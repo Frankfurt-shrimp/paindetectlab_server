@@ -1,0 +1,64 @@
+# ─────────────────────────────────────────────────────────────────────────
+# paindetectlab_server — .gitignore
+# Goal: publish ONLY the OF2.2 server source (incl. the TCN pain layer).
+# Excludes build deps/outputs, captured face recordings, secrets, and logs.
+# ─────────────────────────────────────────────────────────────────────────
+
+# ── Build dependencies & outputs ────────────────────────────────────────
+# third_party/ = vendored dlib / OpenCV / OpenFace / json / cppzmq sources
+#   (huge, own .git, own licenses — re-clone per CLAUDE.md "reproduce").
+# build/      = compiled artifacts incl. OpenFace2Server.exe (regen: build.ps1).
+third_party/
+build/
+
+# ── Runtime output: recordings (REAL FACES — privacy), DB, sessions, logs ─
+web/output/
+output/
+*.db
+*.sqlite
+*.sqlite3
+
+# ── Captured / sample media (never commit recorded video) ────────────────
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# ── Logs & generated diagnostic output ───────────────────────────────────
+*.log
+*.log.err
+*_out.txt
+
+# ── Deployment-specific config & secrets (create your own; not committed) ─
+# pain-tunnel.yml holds the Cloudflare tunnel UUID + a local credentials path.
+web/scripts/pain-tunnel.yml
+.env
+*.env
+*.pem
+*.key
+*.crt
+*.pfx
+*.p12
+
+# ── Compiled binaries (all normally under build/; listed defensively) ────
+*.exe
+*.dll
+*.lib
+*.obj
+*.exp
+*.def
+*.pdb
+*.ilk
+
+# ── Python ───────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# ── OS / editor ──────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

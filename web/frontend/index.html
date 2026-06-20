@@ -1,0 +1,1032 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>OF2.2 Backend Inspector</title>
+  <!-- 版本鎖死：CDN 未鎖版本時，2026-06 @babel/standalone 自動升到 8.0.1，
+       其 React preset 預設改用 automatic runtime（產生 import 陳述句）→ 被當成
+       傳統 script 注入 → "Cannot use import statement outside a module" → 整頁全黑。
+       Babel 7.x 預設 classic runtime（React.createElement），故鎖在 7.26.4。 -->
+  <script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone@7.26.4/babel.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { font-family: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace; }
+    .panel { background:#0f172a; border:1px solid #1e293b; border-radius:6px; }
+    .panel-title { font-size:11px; letter-spacing:0.06em; text-transform:uppercase;
+                   color:#64748b; padding:6px 10px; border-bottom:1px solid #1e293b;
+                   display:flex; justify-content:space-between; align-items:center; }
+    .kv          { display:flex; justify-content:space-between; font-size:12px; padding:2px 10px; }
+    .kv .k       { color:#94a3b8; }
+    .kv .v       { color:#e2e8f0; font-weight:600; }
+    .tbl         { width:100%; font-size:11px; }
+    .tbl th,
+    .tbl td      { padding:2px 6px; text-align:left; border-bottom:1px solid #1e293b; }
+    .tbl th      { color:#64748b; font-weight:600; font-size:10px;
+                   text-transform:uppercase; letter-spacing:0.06em; }
+    .tbl td.num  { font-variant-numeric: tabular-nums; text-align:right; }
+    .pspi-row    { background:#1e1b4b22; }
+    .bar         { display:inline-block; height:6px; background:#475569; vertical-align:middle; border-radius:1px; }
+    .bar-pain    { background:#dc2626; }
+    .bar-ok      { background:#16a34a; }
+    .badge       { font-size:10px; padding:1px 6px; border-radius:3px; font-weight:600; }
+    .badge-ok    { background:#14532d; color:#86efac; }
+    .badge-warn  { background:#78350f; color:#fcd34d; }
+    .badge-err   { background:#7f1d1d; color:#fca5a5; }
+    .badge-info  { background:#1e3a8a; color:#93c5fd; }
+    .badge-muted { background:#1e293b; color:#94a3b8; }
+    pre.json     { font-size:11px; color:#cbd5e1; max-height:200px;
+                   overflow:auto; padding:8px 10px; background:#020617; margin:0; }
+    .log-line    { font-size:11px; padding:1px 10px; border-bottom:1px solid #1e293b; }
+    .log-ts      { color:#64748b; }
+    .log-info    { color:#cbd5e1; }
+    .log-warn    { color:#fcd34d; }
+    .log-err     { color:#fca5a5; }
+    .dot         { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
+    .dot-ok      { background:#22c55e; box-shadow:0 0 8px #22c55e; }
+    .dot-warn    { background:#eab308; }
+    .dot-err     { background:#ef4444; }
+    .dot-muted   { background:#475569; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+<div id="root"></div>
+
+<!-- MediaPipe (for landmark overlay only — purely visual aid for the operator) -->
+<script type="module">
+import { FaceLandmarker, FilesetResolver }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+let _lk = null;
+async function init() {
+  try {
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    _lk = await FaceLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+        delegate: "GPU",
+      },
+      runningMode: "VIDEO",
+      numFaces: 1,
+    });
+    window.dispatchEvent(new Event("mp-ready"));
+  } catch (e) { console.error("MediaPipe init failed", e); }
+}
+window.mpDetect  = (video, ts) => {
+  if (!_lk) return [];
+  try { return _lk.detectForVideo(video, ts).faceLandmarks || []; } catch { return []; }
+};
+window.mpIsReady = () => !!_lk;
+init().catch(console.error);
+</script>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef, useCallback } = React;
+
+/* ──────────────────────────────────────────────────────────────────────── */
+/*  Config                                                                  */
+/* ──────────────────────────────────────────────────────────────────────── */
+
+const AU_META = {
+  au1:  { label:"AU01", name:"內眉上抬",   pspi:false },
+  au2:  { label:"AU02", name:"外眉上抬",   pspi:false },
+  au4:  { label:"AU04", name:"皺眉",       pspi:true  },
+  au5:  { label:"AU05", name:"上瞼上抬",   pspi:false },
+  au6:  { label:"AU06", name:"提頰",       pspi:true  },
+  au7:  { label:"AU07", name:"緊眼",       pspi:true  },
+  au9:  { label:"AU09", name:"皺鼻",       pspi:true  },
+  au10: { label:"AU10", name:"上唇上抬",   pspi:true  },
+  au12: { label:"AU12", name:"微笑",       pspi:false },
+  au14: { label:"AU14", name:"嘴角酒窩",   pspi:false },
+  au15: { label:"AU15", name:"嘴角下垂",   pspi:false },
+  au17: { label:"AU17", name:"提下巴",     pspi:false },
+  au20: { label:"AU20", name:"嘴角拉伸",   pspi:false },
+  au23: { label:"AU23", name:"抿唇",       pspi:false },
+  au25: { label:"AU25", name:"開唇",       pspi:false },
+  au26: { label:"AU26", name:"落顎",       pspi:false },
+  au43: { label:"AU43", name:"閉眼",       pspi:true  },
+};
+const AU_ORDER = Object.keys(AU_META);
+
+// HSEmotion 8-class AffectNet labels — keys MUST match backend strings exactly.
+const EMOTION_EMOJI = {
+  Anger:     "😠",
+  Contempt:  "😒",
+  Disgust:   "🤢",
+  Fear:      "😨",
+  Happiness: "😊",
+  Neutral:   "😐",
+  Sadness:   "😢",
+  Surprise:  "😮",
+};
+
+// 15 Hz：TCN-lagged 在 25Hz BioVid 上訓練，diff_5/diff_10 假設高幀率時間尺度。
+// 1 Hz 會讓時序特徵完全失真，故拉到 15Hz（最接近訓練、又不超過 C++ server
+// + HSEmotion 的處理能力 ~40ms/幀）。要回到純檢視模式可改回 1。
+const TARGET_HZ = 15;
+const CAPTURE_W = 640;
+const CAPTURE_H = 480;
+const JPEG_Q    = 70;
+const LATENCY_BUFFER = 120;        // last N frames for stats
+const LOG_BUFFER     = 200;
+
+function pspi(au) {
+  if (!au) return 0;
+  const g = k => Math.max(0, au[k] ?? 0);
+  return g("au4") + Math.max(g("au6"), g("au7")) + Math.max(g("au9"), g("au10")) + g("au43");
+}
+function pct(x, max=5) { return Math.max(0, Math.min(100, (x / max) * 100)); }
+function fmt(x, d=2)  { return x == null ? "—" : Number(x).toFixed(d); }
+function nowHMS() {
+  const d = new Date();
+  return d.toTimeString().slice(0,8) + "." + String(d.getMilliseconds()).padStart(3,"0");
+}
+
+function percentile(arr, p) {
+  if (!arr.length) return 0;
+  const sorted = [...arr].sort((a,b)=>a-b);
+  return sorted[Math.max(0, Math.min(sorted.length-1, Math.floor(sorted.length * p)))];
+}
+
+/* ──────────────────────────────────────────────────────────────────────── */
+/*  Sub-components                                                          */
+/* ──────────────────────────────────────────────────────────────────────── */
+
+function Header({wsState, device, modelLoaded, sessionId, backend, version}) {
+  const dotClass =
+    wsState === "connected" ? "dot-ok" :
+    wsState === "connecting"? "dot-warn" : "dot-err";
+  return (
+    <header className="px-3 py-2 border-b border-slate-800 flex items-center gap-4
+                       text-xs flex-wrap" style={{background:"#020617"}}>
+      <div className="font-bold text-sm">
+        <span className={`dot ${dotClass}`}></span>
+        OF2.2 Backend Inspector
+      </div>
+      <span className="text-slate-400">ws=<span className="text-slate-100">{wsState}</span></span>
+      <span className="text-slate-400">device=<span className="text-slate-100">{device || "—"}</span></span>
+      <span className="text-slate-400">model_loaded=
+        <span className={modelLoaded ? "text-emerald-400" : "text-rose-400"}>{String(modelLoaded)}</span>
+      </span>
+      <span className="text-slate-400">backend=<span className="text-slate-100">{backend || "—"}</span></span>
+      <span className="text-slate-400">session_id=
+        <span className="text-slate-100">{sessionId ? sessionId.slice(0,8)+"…" : "—"}</span>
+      </span>
+      <span className="ml-auto text-slate-500">v{version}</span>
+    </header>
+  );
+}
+
+function Panel({title, badge, badgeClass, children}) {
+  return (
+    <div className="panel">
+      <div className="panel-title">
+        <span>{title}</span>
+        {badge && <span className={`badge ${badgeClass||"badge-info"}`}>{badge}</span>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function KV({k, v, mono=true}) {
+  return (
+    <div className="kv">
+      <span className="k">{k}</span>
+      <span className="v" style={mono?{fontFamily:"inherit"}:{}}>{v}</span>
+    </div>
+  );
+}
+
+// 疼痛判斷面板：TCN（深度學習時序）vs PSPI（規則公式）並列
+function PainPanel({result, pspiVal}) {
+  const prob   = result?.pain_prob_smoothed;      // smoothing 後機率
+  const raw    = result?.pain_prob;               // 單幀原始機率
+  const flag   = result?.pain_flag;               // 遲滯後狀態
+  const ready  = result?.pain_ready;
+  const frames = result?.pain_frames ?? 0;
+
+  // TCN 狀態色
+  const tcnBadge = !ready ? `暖機中 ${frames}/20` : (flag ? "疼痛" : "無痛");
+  const tcnClass = !ready ? "badge-muted" : (flag ? "badge-err" : "badge-ok");
+  const probPct  = prob != null ? Math.round(prob * 100) : null;
+
+  // PSPI 狀態（規則式：>4 高、>2 中）
+  const pspiLabel = pspiVal > 4 ? "疼痛" : pspiVal > 2 ? "可能" : "無痛";
+  const pspiClass = pspiVal > 4 ? "badge-err" : pspiVal > 2 ? "badge-warn" : "badge-ok";
+
+  const barColor = probPct == null ? "#475569"
+                 : probPct >= 55 ? "#dc2626"
+                 : probPct >= 40 ? "#f59e0b" : "#16a34a";
+
+  return (
+    <div className="panel">
+      <div className="panel-title">
+        <span>疼痛判斷（TCN vs PSPI）</span>
+        <span className={`badge ${tcnClass}`}>{tcnBadge}</span>
+      </div>
+
+      {/* TCN 主顯示 */}
+      <div style={{padding:"12px"}}>
+        <div style={{display:"flex", alignItems:"baseline", gap:"8px"}}>
+          <span style={{fontSize:"12px", color:"#94a3b8"}}>TCN 疼痛機率</span>
+          <span style={{fontSize:"28px", fontWeight:"bold",
+                        color: barColor, fontVariantNumeric:"tabular-nums"}}>
+            {probPct != null ? `${probPct}%` : "—"}
+          </span>
+          {flag && ready && (
+            <span className="badge badge-err" style={{marginLeft:"auto"}}>⚠ 偵測到疼痛</span>
+          )}
+        </div>
+        {/* 機率長條 */}
+        <div style={{height:"10px", background:"#1e293b", borderRadius:"5px",
+                     overflow:"hidden", marginTop:"6px"}}>
+          <div style={{height:"100%", width:`${probPct||0}%`, background:barColor,
+                       transition:"width 0.2s, background 0.2s"}}/>
+        </div>
+        {/* 門檻線說明 */}
+        <div style={{display:"flex", justifyContent:"space-between",
+                     fontSize:"10px", color:"#64748b", marginTop:"2px"}}>
+          <span>0%</span>
+          <span>進入55% / 離開40%（遲滯）</span>
+          <span>100%</span>
+        </div>
+
+        <div style={{display:"grid", gridTemplateColumns:"1fr 1fr", gap:"6px",
+                     marginTop:"10px", fontSize:"12px"}}>
+          <KV k="單幀原始機率" v={raw != null ? `${Math.round(raw*100)}%` : "—"}/>
+          <KV k="視窗幀數" v={frames}/>
+        </div>
+      </div>
+
+      {/* PSPI 對照（規則式） */}
+      <div style={{padding:"10px 12px", borderTop:"1px solid #1e293b",
+                   display:"flex", alignItems:"center", gap:"8px"}}>
+        <span style={{fontSize:"12px", color:"#94a3b8"}}>PSPI（規則公式對照）</span>
+        <span style={{fontSize:"18px", fontWeight:"bold", color:"#e2e8f0",
+                      fontVariantNumeric:"tabular-nums"}}>{pspiVal.toFixed(2)}</span>
+        <span className={`badge ${pspiClass}`} style={{marginLeft:"auto"}}>{pspiLabel}</span>
+      </div>
+
+      <div style={{padding:"6px 12px", borderTop:"1px solid #1e293b",
+                   fontSize:"10px", color:"#64748b"}}>
+        TCN：BioVid 訓練的時序深度模型（看最近數秒變化）。
+        PSPI：單幀 AU 加權公式。需先校準 baseline 才準確。
+      </div>
+    </div>
+  );
+}
+
+function LatencyChart({series}) {
+  const canvasRef = useRef(null);
+  useEffect(() => {
+    const c = canvasRef.current; if (!c) return;
+    const w = c.clientWidth, h = c.clientHeight;
+    c.width = w; c.height = h;
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#020617"; ctx.fillRect(0,0,w,h);
+    if (series.length < 2) return;
+    const maxV = Math.max(50, ...series.map(p => Math.max(p.srv||0, p.rtt||0)));
+    const step = w / (LATENCY_BUFFER - 1);
+    const draw = (key, color) => {
+      ctx.beginPath(); ctx.strokeStyle = color; ctx.lineWidth = 1;
+      series.forEach((p, i) => {
+        const x = i * step;
+        const y = h - ((p[key]||0) / maxV) * (h - 4) - 2;
+        i === 0 ? ctx.moveTo(x,y) : ctx.lineTo(x,y);
+      });
+      ctx.stroke();
+    };
+    // gridlines
+    ctx.strokeStyle = "#1e293b"; ctx.lineWidth = 0.5;
+    [0.25, 0.5, 0.75].forEach(f => {
+      ctx.beginPath(); ctx.moveTo(0, f*h); ctx.lineTo(w, f*h); ctx.stroke();
+    });
+    draw("rtt", "#60a5fa");
+    draw("srv", "#34d399");
+    // axis label
+    ctx.fillStyle = "#64748b"; ctx.font = "9px ui-monospace";
+    ctx.fillText(`max ${maxV.toFixed(0)}ms`, 4, 10);
+    ctx.fillStyle = "#34d399"; ctx.fillText("srv", w-30, 10);
+    ctx.fillStyle = "#60a5fa"; ctx.fillText("rtt", w-30, 20);
+  }, [series]);
+  return <canvas ref={canvasRef} style={{width:"100%", height:"110px", display:"block"}} />;
+}
+
+// 錄影管理：列出已存錄影、預覽播放、刪除
+function RecordingsPanel() {
+  const [recs, setRecs] = useState([]);
+  const [count, setCount] = useState(0);
+  const [selected, setSelected] = useState(null);   // 目前預覽的 uid
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(null);           // 刪除中的 uid
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    try {
+      const r = await fetch("/api/recordings?limit=200").then(r => r.json());
+      setRecs(r.recordings || []);
+      setCount(r.count || 0);
+    } catch (e) { /* swallow */ }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => { refresh(); }, [refresh]);
+
+  const del = useCallback(async (uid) => {
+    if (!window.confirm(`確定刪除這筆錄影？\n${uid}\n（影片檔與紀錄都會刪除，無法復原）`)) return;
+    setBusy(uid);
+    try {
+      await fetch(`/api/recordings/${uid}`, { method: "DELETE" });
+      if (selected === uid) setSelected(null);
+      await refresh();
+    } catch (e) { alert("刪除失敗: " + e.message); }
+    setBusy(null);
+  }, [refresh, selected]);
+
+  const fmtTime = (iso) => iso ? iso.replace("T", " ").slice(0, 19) : "—";
+  const eventColor = (ev) => ev === "pain" ? "badge-err" : "badge-info";
+
+  return (
+    <Panel title="錄影管理（落地收集資料）"
+           badge={`${count} 筆`} badgeClass="badge-muted">
+      <div style={{padding: "8px 12px", display: "flex", gap: "8px", alignItems: "center",
+                   borderBottom: "1px solid #1e293b"}}>
+        <button onClick={refresh} disabled={loading}
+                style={{fontSize: "12px", padding: "4px 10px", background: "#1e293b",
+                        color: "#e2e8f0", border: "1px solid #334155", borderRadius: "4px",
+                        cursor: "pointer"}}>
+          {loading ? "讀取中…" : "↻ 重新整理"}
+        </button>
+        <span style={{fontSize: "11px", color: "#64748b"}}>點「預覽」播放，點「刪除」移除</span>
+      </div>
+
+      {/* 預覽播放器 */}
+      {selected && (
+        <div style={{padding: "10px 12px", borderBottom: "1px solid #1e293b"}}>
+          <div style={{fontSize: "11px", color: "#94a3b8", marginBottom: "4px"}}>
+            預覽：{selected}
+          </div>
+          <video key={selected} controls autoPlay style={{width: "100%", maxHeight: "320px",
+                 background: "#000", borderRadius: "4px"}}
+                 src={`/api/recordings/${selected}/video`} />
+        </div>
+      )}
+
+      {/* 清單 */}
+      <div style={{maxHeight: "300px", overflowY: "auto"}}>
+        <table className="tbl" style={{fontSize: "12px"}}>
+          <thead><tr>
+            <th>時間</th><th>標籤</th><th>長度</th><th>幀</th>
+            <th className="hidden md:table-cell">疼痛均值</th><th>操作</th>
+          </tr></thead>
+          <tbody>
+            {recs.map((r) => (
+              <tr key={r.recording_uid}
+                  className={selected === r.recording_uid ? "pspi-row" : ""}>
+                <td style={{whiteSpace: "nowrap"}}>{fmtTime(r.button_pressed_at)}</td>
+                <td><span className={`badge ${eventColor(r.event_type)}`}>{r.event_type}</span></td>
+                <td>{r.duration_sec != null ? r.duration_sec.toFixed(1) + "s" : "—"}</td>
+                <td>{r.frame_count ?? "—"}</td>
+                <td className="hidden md:table-cell">
+                  {r.pain_score_hint != null ? (r.pain_score_hint * 100).toFixed(0) + "%" : "—"}
+                </td>
+                <td style={{whiteSpace: "nowrap"}}>
+                  <button onClick={() => setSelected(r.recording_uid)}
+                          style={{fontSize: "11px", padding: "2px 8px", marginRight: "4px",
+                                  background: "#1e3a5f", color: "#bfdbfe", border: "none",
+                                  borderRadius: "3px", cursor: "pointer"}}>預覽</button>
+                  <button onClick={() => del(r.recording_uid)} disabled={busy === r.recording_uid}
+                          style={{fontSize: "11px", padding: "2px 8px",
+                                  background: "#7f1d1d", color: "#fecaca", border: "none",
+                                  borderRadius: "3px", cursor: "pointer"}}>
+                    {busy === r.recording_uid ? "刪…" : "刪除"}</button>
+                </td>
+              </tr>
+            ))}
+            {recs.length === 0 && (
+              <tr><td colSpan="6" className="text-slate-500" style={{padding: "12px"}}>
+                尚無錄影（在串流中按「一鍵錄製」後會出現）</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </Panel>
+  );
+}
+
+function AuTable({au, presence}) {
+  return (
+    <table className="tbl">
+      <thead><tr>
+        <th>AU</th>
+        <th className="hidden md:table-cell">名稱</th>
+        <th className="text-right">intensity</th>
+        <th style={{width:"40%"}}>bar</th>
+        <th className="text-center">presence</th>
+        <th className="text-center">PSPI</th>
+      </tr></thead>
+      <tbody>
+      {AU_ORDER.map(k => {
+        const meta = AU_META[k];
+        const v   = au?.[k];
+        const pre = presence?.[k];
+        const hasV = v != null;
+        const barClass = meta.pspi && hasV && v > 0.5 ? "bar-pain" : "bar-ok";
+        return (
+          <tr key={k} className={meta.pspi ? "pspi-row" : ""}>
+            <td className="font-bold">{meta.label}</td>
+            <td className="hidden md:table-cell text-slate-400">{meta.name}</td>
+            <td className="num">{hasV ? v.toFixed(3) : "—"}</td>
+            <td>
+              <span className={`bar ${barClass}`}
+                    style={{width: hasV ? `${pct(v)}%` : "0%"}}/>
+            </td>
+            <td className="text-center">{pre == null ? "—" : pre}</td>
+            <td className="text-center text-slate-500">{meta.pspi ? "•" : ""}</td>
+          </tr>
+        );
+      })}
+      </tbody>
+    </table>
+  );
+}
+
+/* ──────────────────────────────────────────────────────────────────────── */
+/*  App                                                                     */
+/* ──────────────────────────────────────────────────────────────────────── */
+
+function App() {
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const captureCanvasRef = useRef(document.createElement("canvas"));
+  const wsRef = useRef(null);
+  const inFlightRef = useRef(false);
+  const sendTickerRef = useRef(null);
+  const lastSendMsRef = useRef(0);
+
+  const [wsState, setWsState] = useState("disconnected");
+  const [device, setDevice] = useState(null);
+  const [gpu, setGpu] = useState(null);
+  const [modelLoaded, setModelLoaded] = useState(false);
+  const [sessionId, setSessionId] = useState(null);
+  const [auLabels, setAuLabels] = useState([]);
+  const [backend, setBackend] = useState(null);
+
+  const [healthBody, setHealthBody] = useState(null);
+  const [configBody, setConfigBody] = useState(null);
+  const [baseline, setBaseline]     = useState(null);
+
+  const [lastResult, setLastResult] = useState(null);
+  const [lastRaw, setLastRaw]       = useState(null);
+  const [stats, setStats]           = useState({
+    sent:0, recv:0, drop:0, err:0, busy:0, lastSendTs:0, lastRecvTs:0,
+  });
+  const [latencyHistory, setLatencyHistory] = useState([]);
+  const [events, setEvents] = useState([]);
+  // targetHz is fixed at TARGET_HZ (1 Hz); no state, no slider.
+  const [streaming, setStreaming] = useState(true);
+  const [showLandmarks, setShowLandmarks] = useState(true);
+  const [mpReady, setMpReady] = useState(false);
+  const [mpLandmarks, setMpLandmarks] = useState([]);
+
+  const logEvent = useCallback((level, msg) => {
+    setEvents(p => {
+      const next = [...p, {t: nowHMS(), lvl: level, msg}];
+      return next.length > LOG_BUFFER ? next.slice(-LOG_BUFFER) : next;
+    });
+  }, []);
+
+  /* ── /api/health + /api/config polling ─────────────────────────────── */
+  useEffect(() => {
+    const fetchAll = async () => {
+      try {
+        const h = await fetch("/api/health").then(r => r.json());
+        setHealthBody(h);
+        setModelLoaded(!!h.model_loaded);
+        setDevice(h.device);
+        setGpu(h.gpu_name);
+      } catch (e) { /* swallow */ }
+      try {
+        const c = await fetch("/api/config").then(r => r.json());
+        setConfigBody(c);
+        setAuLabels(c.au_labels || []);
+      } catch (e) { /* swallow */ }
+    };
+    fetchAll();
+    const id = setInterval(fetchAll, 5000);
+    return () => clearInterval(id);
+  }, []);
+
+  /* ── /api/baseline polling (fast when calibrating, slow when idle) ── */
+  /* per-session：帶上自己的 session_id，A/B 設備各自獨立 baseline */
+  useEffect(() => {
+    const sid = sessionId || "default";
+    const fetchBaseline = async () => {
+      try {
+        const r = await fetch(`/api/baseline?session_id=${encodeURIComponent(sid)}`).then(r => r.json());
+        setBaseline(r);
+      } catch (e) { /* swallow */ }
+    };
+    fetchBaseline();
+    const fast = baseline?.calibrating;
+    const id = setInterval(fetchBaseline, fast ? 400 : 3000);
+    return () => clearInterval(id);
+  }, [baseline?.calibrating, sessionId]);
+
+  const startBaseline = useCallback(async (sampleCount) => {
+    try {
+      const r = await fetch("/api/baseline/start", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({sample_count: sampleCount, session_id: sessionId || "default"}),
+      });
+      const body = await r.json();
+      setBaseline(body);
+      logEvent("info", `baseline calibration started (target=${sampleCount} samples, session=${(sessionId||"default").slice(0,8)})`);
+    } catch (e) { logEvent("err", `baseline start failed: ${e.message}`); }
+  }, [logEvent, sessionId]);
+
+  const clearBaselineApi = useCallback(async () => {
+    try {
+      const sid = sessionId || "default";
+      const r = await fetch(`/api/baseline?session_id=${encodeURIComponent(sid)}`, {method: "DELETE"});
+      const body = await r.json();
+      setBaseline(body);
+      logEvent("info", "baseline cleared");
+    } catch (e) { logEvent("err", `baseline clear failed: ${e.message}`); }
+  }, [logEvent, sessionId]);
+
+  /* ── camera ────────────────────────────────────────────────────────── */
+  useEffect(() => {
+    navigator.mediaDevices.getUserMedia({video:{width:CAPTURE_W, height:CAPTURE_H}, audio:false})
+      .then(s => { if (videoRef.current) { videoRef.current.srcObject = s; videoRef.current.play(); }})
+      .catch(e => logEvent("err", `camera error: ${e.message}`));
+  }, []);
+
+  /* ── mp ready ──────────────────────────────────────────────────────── */
+  useEffect(() => {
+    const handler = () => setMpReady(true);
+    window.addEventListener("mp-ready", handler);
+    if (window.mpIsReady?.()) setMpReady(true);
+    return () => window.removeEventListener("mp-ready", handler);
+  }, []);
+
+  /* ── WS ────────────────────────────────────────────────────────────── */
+  const connect = useCallback(() => {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const url   = `${proto}://${location.host}/ws/au`;
+    setWsState("connecting");
+    logEvent("info", `WS connecting → ${url}`);
+    const ws = new WebSocket(url);
+    wsRef.current = ws;
+
+    ws.onopen = () => { setWsState("connected"); logEvent("info", "WS open"); };
+    ws.onerror = () => { setWsState("error"); logEvent("err", "WS error"); };
+    ws.onclose = () => {
+      setWsState("disconnected"); inFlightRef.current = false;
+      logEvent("warn", "WS closed, reconnecting in 3s");
+      setTimeout(connect, 3000);
+    };
+    ws.onmessage = ev => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "session_start") {
+          setSessionId(msg.session_id);
+          setDevice(msg.device);
+          setBackend(msg.backend);
+          setAuLabels(msg.au_labels || []);
+          logEvent("info", `session_start id=${msg.session_id?.slice(0,8)}… au_labels=${(msg.au_labels||[]).length}`);
+        } else if (msg.type === "au_result") {
+          inFlightRef.current = false;
+          const now = performance.now();
+          const rtt = now - lastSendMsRef.current;
+          setLastResult(msg);
+          setLastRaw(msg);
+          setStats(s => {
+            const next = {
+              sent: s.sent,
+              recv: s.recv + 1,
+              drop: s.drop + (msg.queue_depth ? 1 : 0),
+              busy: s.busy + (msg.queue_depth ? 1 : 0),
+              err:  s.err,
+              lastSendTs: s.lastSendTs,
+              lastRecvTs: Date.now(),
+            };
+            return next;
+          });
+          setLatencyHistory(h => {
+            const point = { srv: msg.latency_ms || 0, rtt, t: now };
+            const next = [...h, point];
+            return next.length > LATENCY_BUFFER ? next.slice(-LATENCY_BUFFER) : next;
+          });
+        } else if (msg.type === "error") {
+          setStats(s => ({...s, err: s.err+1}));
+          logEvent("err", `server error: ${msg.message}`);
+        }
+      } catch (e) { logEvent("err", `bad msg: ${e.message}`); }
+    };
+  }, [logEvent]);
+
+  useEffect(() => { connect(); }, [connect]);
+
+  /* ── frame send loop ──────────────────────────────────────────────── */
+  useEffect(() => {
+    if (!streaming) return;
+    const intervalMs = 1000 / TARGET_HZ;
+    const id = setInterval(() => {
+      const video = videoRef.current; const ws = wsRef.current;
+      if (!video || !ws || ws.readyState !== WebSocket.OPEN) return;
+      if (video.readyState < 2) return;
+      if (inFlightRef.current) return;     // backpressure
+
+      const cap = captureCanvasRef.current;
+      cap.width = CAPTURE_W; cap.height = CAPTURE_H;
+      const cx = cap.getContext("2d");
+      cx.drawImage(video, 0, 0, CAPTURE_W, CAPTURE_H);
+      cap.toBlob(async blob => {
+        if (!blob) return;
+        const ab = await blob.arrayBuffer();
+        // base64 encode
+        let bin = ""; const u8 = new Uint8Array(ab);
+        for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+        const b64 = btoa(bin);
+
+        inFlightRef.current = true;
+        lastSendMsRef.current = performance.now();
+        const payload = {
+          type: "frame",
+          session_id: sessionId || "boot",
+          frame_index: Math.floor(performance.now()),
+          client_ts: Date.now(),
+          width: CAPTURE_W, height: CAPTURE_H,
+          image_b64: b64,
+        };
+        try {
+          ws.send(JSON.stringify(payload));
+          setStats(s => ({...s, sent: s.sent+1, lastSendTs: Date.now()}));
+        } catch (e) {
+          inFlightRef.current = false;
+          setStats(s => ({...s, err: s.err+1}));
+          logEvent("err", `ws.send failed: ${e.message}`);
+        }
+      }, "image/jpeg", JPEG_Q/100);
+    }, intervalMs);
+    sendTickerRef.current = id;
+    return () => clearInterval(id);
+  }, [streaming, sessionId, logEvent]);
+
+  /* ── render loop: draw bbox + landmarks overlay on canvas ─────────── */
+  useEffect(() => {
+    let raf;
+    const draw = () => {
+      const c = canvasRef.current; const v = videoRef.current;
+      if (c && v && v.videoWidth) {
+        if (c.width !== v.videoWidth) { c.width = v.videoWidth; c.height = v.videoHeight; }
+        const ctx = c.getContext("2d");
+        ctx.clearRect(0,0,c.width,c.height);
+        // MediaPipe local landmarks (orange dots)
+        if (showLandmarks && mpReady) {
+          const lms = window.mpDetect(v, performance.now());
+          if (lms && lms[0]) {
+            setMpLandmarks(lms[0]);
+            ctx.fillStyle = "#fb923c";
+            lms[0].forEach(p => {
+              ctx.fillRect(p.x*c.width-1, p.y*c.height-1, 2, 2);
+            });
+          }
+        }
+        // OF2 bbox (green)
+        const bb = lastResult?.bbox;
+        // bbox is in capture coords (640x480) — scale to video display size
+        if (bb) {
+          const sx = c.width / CAPTURE_W, sy = c.height / CAPTURE_H;
+          ctx.strokeStyle = "#22c55e"; ctx.lineWidth = 2;
+          ctx.strokeRect(bb.x*sx, bb.y*sy, bb.w*sx, bb.h*sy);
+        }
+      }
+      raf = requestAnimationFrame(draw);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [lastResult, mpReady, showLandmarks]);
+
+  /* ── derived stats ──────────────────────────────────────────────── */
+  const srvList = latencyHistory.map(p => p.srv);
+  const rttList = latencyHistory.map(p => p.rtt);
+  const srvP50 = percentile(srvList, 0.5);
+  const srvP95 = percentile(srvList, 0.95);
+  const rttP50 = percentile(rttList, 0.5);
+  const rttP95 = percentile(rttList, 0.95);
+  const recentMs = latencyHistory.length > 1
+    ? (latencyHistory[latencyHistory.length-1].t - latencyHistory[0].t) : 0;
+  const fpsRecv = recentMs > 0 ? (latencyHistory.length / (recentMs/1000)) : 0;
+
+  const auDict = lastResult?.au || {};
+  const auPres = lastResult?.au_presence || {};  // not in OF3 schema yet
+  const pspiVal = pspi(auDict);
+
+  /* ── layout ──────────────────────────────────────────────────────── */
+  return (
+    <div className="min-h-screen flex flex-col">
+      <Header wsState={wsState} device={device} modelLoaded={modelLoaded}
+              sessionId={sessionId} backend={backend} version="2.0"/>
+
+      <div className="grid grid-cols-12 gap-2 p-2 flex-1">
+
+        {/* ─ LEFT COLUMN: AU TABLE + LATENCY CHART ─ */}
+        <div className="col-span-12 xl:col-span-6 flex flex-col gap-2">
+          <Panel
+            title="17 AU intensity + presence"
+            badge={`PSPI ${pspiVal.toFixed(2)}`}
+            badgeClass={pspiVal > 4 ? "badge-err" : pspiVal > 2 ? "badge-warn" : "badge-ok"}>
+            <AuTable au={auDict} presence={auPres}/>
+          </Panel>
+
+          {/* ── 疼痛判斷：TCN vs PSPI 並列 ── */}
+          <PainPanel result={lastResult} pspiVal={pspiVal}/>
+          <Panel title="Latency history (last 120 frames)"
+                 badge={`recv ${fpsRecv.toFixed(1)} fps`}
+                 badgeClass="badge-muted">
+            <LatencyChart series={latencyHistory}/>
+            <div className="grid grid-cols-4 gap-2 p-2 text-xs border-t border-slate-800">
+              <KV k="srv p50" v={`${srvP50.toFixed(1)} ms`}/>
+              <KV k="srv p95" v={`${srvP95.toFixed(1)} ms`}/>
+              <KV k="rtt p50" v={`${rttP50.toFixed(1)} ms`}/>
+              <KV k="rtt p95" v={`${rttP95.toFixed(1)} ms`}/>
+            </div>
+          </Panel>
+        </div>
+
+        {/* ─ MIDDLE COLUMN: CAMERA + LAST FRAME + STATS ─ */}
+        <div className="col-span-12 xl:col-span-3 flex flex-col gap-2">
+          <Panel title="Camera + landmark overlay"
+                 badge={mpReady ? "mp ready" : "mp loading"}
+                 badgeClass={mpReady ? "badge-ok" : "badge-muted"}>
+            <div className="relative">
+              <video ref={videoRef} className="block w-full" autoPlay muted playsInline/>
+              <canvas ref={canvasRef}
+                      className="absolute inset-0 w-full h-full pointer-events-none"/>
+            </div>
+            <div className="grid grid-cols-2 text-xs p-2 border-t border-slate-800">
+              <label className="flex gap-1 items-center text-slate-400">
+                <input type="checkbox" checked={showLandmarks}
+                       onChange={e=>setShowLandmarks(e.target.checked)}/> landmarks
+              </label>
+              <label className="flex gap-1 items-center text-slate-400">
+                <input type="checkbox" checked={streaming}
+                       onChange={e=>setStreaming(e.target.checked)}/> streaming
+              </label>
+            </div>
+            <div className="text-xs p-2 border-t border-slate-800 flex items-center gap-2">
+              <span className="text-slate-400">target Hz:</span>
+              <span className="text-slate-100 font-bold">{TARGET_HZ}</span>
+              <span className="text-slate-500 text-[10px] ml-auto">(fixed)</span>
+            </div>
+          </Panel>
+
+          <Panel title="Last au_result"
+                 badge={lastResult?.face_found ? "face=true" : "face=false"}
+                 badgeClass={lastResult?.face_found ? "badge-ok" : "badge-err"}>
+            <KV k="confidence" v={fmt(lastResult?.confidence ?? null, 3)}/>
+            <KV k="latency_ms (srv)" v={fmt(lastResult?.latency_ms ?? null, 1)}/>
+            <KV k="frame_index" v={lastResult?.frame_index ?? "—"}/>
+            <KV k="server_ts" v={lastResult?.server_ts
+              ? new Date(lastResult.server_ts).toISOString().slice(11,23) : "—"}/>
+            <KV k="queue_depth" v={lastResult?.queue_depth ?? "—"}/>
+            <KV k="bbox" v={lastResult?.bbox
+              ? `x=${lastResult.bbox.x} y=${lastResult.bbox.y} w=${lastResult.bbox.w} h=${lastResult.bbox.h}`
+              : "—"}/>
+            <KV k="emotion" v={
+              lastResult?.emotion
+                ? `${EMOTION_EMOJI[lastResult.emotion] || ""} ${lastResult.emotion}`
+                : "—"
+            }/>
+            <KV k="emotion_conf" v={fmt(lastResult?.emotion_conf ?? null, 3)}/>
+          </Panel>
+
+          {/* ── Phase 3.5: Emotion classifier panel ── */}
+          <Panel title="Emotion (HSEmotion)"
+                 badge={lastResult?.emotion
+                   ? `${lastResult.emotion} ${(lastResult.emotion_conf*100).toFixed(0)}%`
+                   : "—"}
+                 badgeClass={lastResult?.emotion ? "badge-info" : "badge-muted"}>
+            {lastResult?.emotion ? (
+              <>
+                <div className="flex items-center gap-3 px-3 py-2">
+                  <span style={{fontSize:"38px", lineHeight:1}}>
+                    {EMOTION_EMOJI[lastResult.emotion] || "❓"}
+                  </span>
+                  <div>
+                    <div className="text-lg font-bold text-slate-100">
+                      {lastResult.emotion}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      conf {(lastResult.emotion_conf*100).toFixed(1)}%
+                      &nbsp;·&nbsp; 8-class AffectNet
+                    </div>
+                  </div>
+                </div>
+                {lastResult.emotion_scores && (
+                  <div className="border-t border-slate-800 p-2">
+                    <div className="text-[10px] uppercase text-slate-500 mb-1">
+                      all 8 scores
+                    </div>
+                    {Object.entries(lastResult.emotion_scores)
+                      .sort(([,a],[,b]) => b - a)
+                      .map(([cls, p]) => (
+                        <div key={cls} className="flex items-center gap-2 text-[11px] mb-0.5">
+                          <span className="w-16 text-slate-400">
+                            {EMOTION_EMOJI[cls] || ""} {cls}
+                          </span>
+                          <div className="flex-1 bg-slate-800 h-1.5 rounded-sm overflow-hidden">
+                            <div
+                              style={{
+                                width: `${p*100}%`,
+                                background: cls === lastResult.emotion ? "#60a5fa" : "#475569",
+                                height: "100%",
+                              }}/>
+                          </div>
+                          <span className="w-12 text-right text-slate-300 font-variant-numeric tabular-nums">
+                            {(p*100).toFixed(1)}%
+                          </span>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="kv text-slate-500 py-2">
+                {lastResult?.face_found === false
+                  ? "no face → no emotion"
+                  : "— (waiting / model not loaded)"}
+              </div>
+            )}
+          </Panel>
+
+          <Panel title="Request stats">
+            <KV k="frames sent" v={stats.sent}/>
+            <KV k="frames recv" v={stats.recv}/>
+            <KV k="busy/drop" v={stats.busy}/>
+            <KV k="server errors" v={stats.err}/>
+            <KV k="last send" v={stats.lastSendTs
+              ? `${((Date.now()-stats.lastSendTs)/1000).toFixed(1)}s ago` : "—"}/>
+            <KV k="last recv" v={stats.lastRecvTs
+              ? `${((Date.now()-stats.lastRecvTs)/1000).toFixed(1)}s ago` : "—"}/>
+          </Panel>
+        </div>
+
+        {/* ─ RIGHT COLUMN: HEALTH + LOG + RAW JSON ─ */}
+        <div className="col-span-12 xl:col-span-3 flex flex-col gap-2">
+          <Panel title="/api/health (5s poll)"
+                 badge={healthBody?.status || "—"}
+                 badgeClass={healthBody?.status === "ok" ? "badge-ok" : "badge-warn"}>
+            {healthBody ? (
+              <>
+                <KV k="status"        v={healthBody.status}/>
+                <KV k="device"        v={healthBody.device}/>
+                <KV k="gpu_name"      v={healthBody.gpu_name ?? "null"}/>
+                <KV k="model_loaded"  v={String(healthBody.model_loaded)}/>
+                <KV k="session_count" v={healthBody.session_count}/>
+              </>
+            ) : <div className="kv text-slate-500">fetching…</div>}
+          </Panel>
+
+          <Panel title="/api/config"
+                 badge={`${auLabels.length} AUs`}
+                 badgeClass="badge-info">
+            {configBody ? (
+              <>
+                <KV k="default_au_hz"      v={configBody.default_au_hz}/>
+                <KV k="default_jpeg_q"     v={configBody.default_jpeg_quality}/>
+                <KV k="default_w x h"      v={`${configBody.default_width} × ${configBody.default_height}`}/>
+                <div className="text-[10px] p-2 text-slate-400 break-all">
+                  au_labels: <span className="text-slate-300">[{auLabels.join(", ")}]</span>
+                </div>
+              </>
+            ) : <div className="kv text-slate-500">fetching…</div>}
+          </Panel>
+
+          <Panel
+            title="Baseline calibration"
+            badge={
+              baseline?.calibrating
+                ? `${baseline.samples_collected}/${baseline.samples_target}`
+                : baseline?.active ? "active" : "idle"
+            }
+            badgeClass={
+              baseline?.calibrating ? "badge-warn"
+              : baseline?.active     ? "badge-ok"
+              :                        "badge-muted"
+            }>
+            <div className="p-2 text-xs">
+              {baseline?.calibrating && (
+                <>
+                  <div className="text-yellow-300 mb-1">
+                    採集中 — 請受試者維持中性表情、面向鏡頭
+                  </div>
+                  <div style={{background:"#1e293b", height:"4px", borderRadius:"2px"}}>
+                    <div style={{
+                      background:"#fcd34d", height:"4px", borderRadius:"2px",
+                      width:`${(baseline.samples_collected / Math.max(1, baseline.samples_target)) * 100}%`,
+                      transition:"width 0.2s"
+                    }}/>
+                  </div>
+                </>
+              )}
+              {baseline?.active && !baseline?.calibrating && (
+                <div className="text-emerald-300 mb-1">
+                  ✓ 基線生效中 — au_intensity = max(0, raw − baseline)
+                </div>
+              )}
+              {!baseline?.active && !baseline?.calibrating && (
+                <div className="text-slate-500 mb-1">
+                  未設定 — 輸出原始 AU；PSPI 含個人 baseline 偏置
+                </div>
+              )}
+              <div className="flex gap-1 mt-2 flex-wrap">
+                <button onClick={() => startBaseline(30)}
+                        disabled={baseline?.calibrating}
+                        className="bg-blue-700 hover:bg-blue-600 disabled:bg-slate-800
+                                   disabled:text-slate-600 px-2 py-1 rounded text-[10px]">
+                  校準 3s (30 samples)
+                </button>
+                <button onClick={() => startBaseline(50)}
+                        disabled={baseline?.calibrating}
+                        className="bg-blue-700 hover:bg-blue-600 disabled:bg-slate-800
+                                   disabled:text-slate-600 px-2 py-1 rounded text-[10px]">
+                  校準 5s (50 samples)
+                </button>
+                <button onClick={() => startBaseline(100)}
+                        disabled={baseline?.calibrating}
+                        className="bg-blue-700 hover:bg-blue-600 disabled:bg-slate-800
+                                   disabled:text-slate-600 px-2 py-1 rounded text-[10px]">
+                  校準 10s (100 samples)
+                </button>
+                <button onClick={clearBaselineApi}
+                        disabled={!baseline?.active && !baseline?.calibrating}
+                        className="bg-rose-800 hover:bg-rose-700 disabled:bg-slate-800
+                                   disabled:text-slate-600 px-2 py-1 rounded text-[10px]">
+                  清除基線
+                </button>
+              </div>
+            </div>
+            {baseline?.active && Object.keys(baseline.values || {}).length > 0 && (
+              <div className="text-[10px] p-2 border-t border-slate-800
+                              text-slate-400 leading-relaxed">
+                <div className="font-bold mb-1 text-slate-300">baseline values (median):</div>
+                {Object.entries(baseline.values).sort(([a],[b])=>{
+                  const numA = parseInt(a.replace("au",""), 10);
+                  const numB = parseInt(b.replace("au",""), 10);
+                  return numA - numB;
+                }).map(([k, v]) => (
+                  <span key={k} className="inline-block mr-3">
+                    {k}=<span className={v > 0.3 ? "text-amber-300" : "text-slate-200"}>
+                      {v.toFixed(3)}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
+          </Panel>
+
+          <Panel title="Event log" badge={`${events.length} entries`}
+                 badgeClass="badge-muted">
+            <div style={{maxHeight:"220px", overflowY:"auto"}}>
+              {events.slice().reverse().map((e, i) => (
+                <div key={i} className={`log-line log-${e.lvl}`}>
+                  <span className="log-ts">{e.t}</span> <span>{e.msg}</span>
+                </div>
+              ))}
+              {events.length === 0 && <div className="kv text-slate-500">no events</div>}
+            </div>
+          </Panel>
+
+          <Panel title="Raw au_result JSON" badge="last">
+            <pre className="json">{lastRaw ? JSON.stringify(lastRaw, null, 2) : "— (waiting)"}</pre>
+          </Panel>
+        </div>
+
+      </div>
+
+      {/* ── 錄影管理（整排寬度，預覽 + 刪除）── */}
+      <div className="px-2 pb-2">
+        <RecordingsPanel/>
+      </div>
+
+      <footer className="px-3 py-1 border-t border-slate-800 text-[10px] text-slate-500"
+              style={{background:"#020617"}}>
+        OpenFace 2.2 Backend Inspector · pain.paindetectlab.com · WS /ws/au · HTTP /api/health /api/config ·
+        backend → OpenFace2Server.exe via ZeroMQ tcp://127.0.0.1:5555
+      </footer>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>

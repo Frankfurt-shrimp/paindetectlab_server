@@ -1,0 +1,79 @@
+"""
+config.py — backend configuration for the OF2 Web wrapper
+(Openface2server/web/backend/).
+
+Designed to be a drop-in replacement for OpenFace3LiteWeb's config.py: same
+HOST / PORT / paths, same AU_LABELS naming convention. Differences:
+  - DEVICE: always "cpu" (OF2.2 has no GPU code path)
+  - AU_LABELS: 17 keys (superset of OF3's 8)
+  - OPENFACE2_SERVER_*: address of the OpenFace2Server.exe ZMQ endpoint
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+# ── Server ──────────────────────────────────────────────────────────
+HOST: str = "0.0.0.0"
+PORT: int = 8765                  # SAME port as OF3 — they take turns
+DEVICE: str = "cpu"               # OF2.2 is CPU-only
+LOG_LEVEL: str = "info"
+
+# ── AU labels (superset of OF3 contract) ────────────────────────────
+# OF3 emitted only 8: au1, au2, au4, au6, au9, au12, au25, au26.
+# OF2.2 covers all 17 below; PSPI needs au4/au6/au7/au9/au10/au43.
+# AU45 (Blink) is mapped to au43 (Eyes Closed) per literature convention.
+AU_LABELS: list[str] = [
+    "au1", "au2", "au4", "au5", "au6", "au7",
+    "au9", "au10", "au12", "au14", "au15", "au17",
+    "au20", "au23", "au25", "au26", "au43",
+]
+
+# ── OpenFace2Server (C++ ZMQ daemon) ────────────────────────────────
+OPENFACE2_SERVER_BIND: str = "tcp://127.0.0.1:5555"
+
+# Layout (after 2026-05-13 restructure):
+#   <repo>/AFER/Openface2server/
+#       ├── build/OpenFace2Server.exe       ← OF2_SERVER_EXE
+#       └── web/
+#           ├── backend/  ← BACKEND_ROOT (this file lives here)
+#           ├── frontend/
+#           └── output/
+#   <repo>/AFER/OpenFace/bin/OpenFace_2.2.0_win_x64/  ← OF2_BIN_DIR
+#   <repo>/AFER/OpenFace3LiteWeb/certs/                ← reused cert source
+BACKEND_ROOT: Path = Path(__file__).resolve().parent     # …/web/backend
+WEB_ROOT:     Path = BACKEND_ROOT.parent                 # …/web
+OF2_ROOT:     Path = WEB_ROOT.parent                     # …/Openface2server
+AFER_ROOT:    Path = OF2_ROOT.parent                     # …/AFER
+
+FRONTEND_DIR: Path = WEB_ROOT / "frontend"
+OUTPUT_DIR:   Path = WEB_ROOT / "output"
+LOGS_DIR:     Path = OUTPUT_DIR / "logs"
+SESSIONS_DIR: Path = OUTPUT_DIR / "sessions"
+
+OF2_BIN_DIR:    Path = AFER_ROOT / "OpenFace" / "bin" / "OpenFace_2.2.0_win_x64"
+OF2_SERVER_EXE: Path = OF2_ROOT  / "build" / "OpenFace2Server.exe"
+
+# ── Inference settings ──────────────────────────────────────────────
+JPEG_QUALITY: int = 70            # client hint; not used server-side
+ZMQ_RECV_TIMEOUT_MS: int = 8000   # request timeout to OF2Server
+
+# ── 落地錄製（一鍵錄製收集訓練資料）─────────────────────────────────
+RECORDINGS_DIR:     Path = OUTPUT_DIR / "recordings"      # mp4 存這裡（依日期分子夾）
+RECORDINGS_DB_PATH: Path = OUTPUT_DIR / "recordings.db"   # SQLite metadata
+PREROLL_SECONDS:    float = 60.0      # 按下錄製前要回溯的秒數（往前錄）
+MAX_RECORD_SECONDS: float = 300.0     # 單段上限 5 分鐘（超過自動停止）
+RECORD_DEFAULT_EVENT: str = "pain"    # event_type 預設值（前端未帶時）
+# 前端選單可用的標籤（pain + HSEmotion 8 基礎情緒）；後端僅驗證、不限制擴充
+RECORD_EVENT_TYPES: list[str] = [
+    "pain", "anger", "contempt", "disgust", "fear",
+    "happy", "neutral", "sad", "surprise",
+]
+# 影片編碼（H.264 供瀏覽器 <video> 預覽；ffmpeg 不在時退回 cv2 mp4v）
+RECORD_X264_PRESET:    str   = "veryfast"  # 速度/壓縮權衡（短片用 veryfast 即可）
+RECORD_X264_CRF:       int   = 23          # 品質（越小越清晰/檔越大；18–28 常用）
+RECORD_FFMPEG_TIMEOUT: float = 300.0       # 單段編碼逾時（秒；與 5 分上限同量級）
+
+# ── Certs (reused from OF3 LiteWeb) ─────────────────────────────────
+CERTS_DIR:    Path = AFER_ROOT / "OpenFace3LiteWeb" / "certs"
+SSL_KEYFILE:  Path = CERTS_DIR / "key.pem"
+SSL_CERTFILE: Path = CERTS_DIR / "cert.pem"

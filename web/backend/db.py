@@ -64,6 +64,13 @@ CREATE TABLE IF NOT EXISTS devices (
     revoked      INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_devices_camera ON devices(camera_id);
+
+-- 護理站 session（持久化：server 重啟後還原未過期的登入，不必重登）
+CREATE TABLE IF NOT EXISTS sessions (
+    sid          TEXT PRIMARY KEY,
+    created_at   REAL,
+    last_active  REAL
+);
 """
 
 # 寫入時允許的欄位（白名單，避免亂塞）
@@ -186,4 +193,32 @@ def revoke_device(camera_id: Optional[str] = None,
                 "UPDATE devices SET revoked = 1 WHERE camera_id = ?", (camera_id,))
         else:
             return 0
+        return int(cur.rowcount)
+
+
+# ── sessions（護理站登入持久化）────────────────────────────────────────
+def upsert_session(sid: str, created_at: float, last_active: float) -> None:
+    with _lock, _conn() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO sessions (sid, created_at, last_active) "
+            "VALUES (?, ?, ?)", (sid, created_at, last_active))
+
+
+def delete_session(sid: str) -> None:
+    with _lock, _conn() as con:
+        con.execute("DELETE FROM sessions WHERE sid = ?", (sid,))
+
+
+def load_sessions() -> list[dict]:
+    with _lock, _conn() as con:
+        rows = con.execute(
+            "SELECT sid, created_at, last_active FROM sessions").fetchall()
+    return [dict(r) for r in rows]
+
+
+def prune_sessions(older_than_epoch: float) -> int:
+    """刪除 last_active 早於門檻（已過期）的 session。回傳刪除筆數。"""
+    with _lock, _conn() as con:
+        cur = con.execute(
+            "DELETE FROM sessions WHERE last_active < ?", (older_than_epoch,))
         return int(cur.rowcount)

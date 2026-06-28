@@ -115,6 +115,11 @@ async def lifespan(app: FastAPI):
 
     # 5) 多鏡頭監控：CameraRegistry 事件 → Hub 廣播 roster 給護理站
     registry.add_listener(lambda ev, payload: hub.broadcast_event(ev, payload))
+    try:
+        restored = auth.load_sessions()         # 跨重啟還原護理站登入
+        print(f"[startup] auth: restored {restored} session(s) from DB", flush=True)
+    except Exception as exc:
+        print(f"[startup] WARNING: auth.load_sessions failed: {exc}", flush=True)
     if cfg.APP_PASSWORD_IS_DEFAULT:
         print("[startup] WARNING: 使用 dev 預設系統密碼；上線請設環境變數 "
               "PAIN_APP_PASSWORD", flush=True)

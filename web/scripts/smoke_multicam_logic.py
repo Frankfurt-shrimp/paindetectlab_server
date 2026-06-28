@@ -155,9 +155,27 @@ async def test_hub():
     check("drop-oldest caps queue at maxsize", m2.queue.qsize() == 2)
 
 
+def test_session_persistence():
+    print("[D] session persistence (跨重啟)")
+    sid = auth.login("testpw123", "10.0.0.50").get("session_id")
+    check("session valid before restart", auth.validate_session(sid) is True)
+    # 模擬 server 重啟：清掉 in-memory，再從 DB 還原
+    auth._sessions.clear(); auth._last_persist.clear()
+    check("not valid before reload (memory cleared)", auth.validate_session(sid) is False)
+    n = auth.load_sessions()
+    check("load_sessions restored >= 1", n >= 1)
+    check("session valid after restart + reload", auth.validate_session(sid) is True)
+    # logout → DB 刪除 → 重啟後不應還原
+    auth.logout(sid)
+    auth._sessions.clear(); auth._last_persist.clear()
+    auth.load_sessions()
+    check("logged-out session not restored", auth.validate_session(sid) is False)
+
+
 def main():
     test_auth()
     test_registry()
+    test_session_persistence()
     asyncio.run(test_hub())
     print()
     if _fail:

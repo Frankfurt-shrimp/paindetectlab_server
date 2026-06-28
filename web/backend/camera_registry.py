@@ -121,6 +121,12 @@ class CameraRegistry:
             e = self._cams.get(camera_id)
             return e.public() if e else None
 
+    def session_for(self, camera_id: str) -> Optional[str]:
+        """回傳某 camera 目前連線的內部 session_id（給錄製/baseline 用 camera_id 定位）。"""
+        with self._lock:
+            e = self._cams.get(camera_id)
+            return e.session_id if e else None
+
     def get_jpeg(self, camera_id: str) -> Optional[bytes]:
         with self._lock:
             e = self._cams.get(camera_id)

@@ -242,7 +242,8 @@ async def _auto_stop_after_max(session_id: str, recording_uid: str) -> None:
 
 @app.post("/api/record/start", response_model=RecordResponse)
 async def record_start(req: RecordStartRequest) -> RecordResponse:
-    sid = _resolve_session(req.session_id)
+    sid = (registry.session_for(req.camera_id) if req.camera_id else None) \
+        or _resolve_session(req.session_id)
     # 驗證標籤（不在清單也允許，但記 log 提醒）
     ev = (req.event_type or cfg.RECORD_DEFAULT_EVENT).strip().lower()
     if ev not in cfg.RECORD_EVENT_TYPES:
@@ -259,7 +260,8 @@ async def record_start(req: RecordStartRequest) -> RecordResponse:
 
 @app.post("/api/record/stop", response_model=RecordResponse)
 async def record_stop(req: RecordStopRequest) -> RecordResponse:
-    sid = _resolve_session(req.session_id)
+    sid = (registry.session_for(req.camera_id) if req.camera_id else None) \
+        or _resolve_session(req.session_id)
     # 編碼 mp4 較重 → 丟 thread
     res = await asyncio.to_thread(recording_service.stop, sid, "manual")
     return RecordResponse(recording=False, **{
@@ -269,8 +271,9 @@ async def record_stop(req: RecordStopRequest) -> RecordResponse:
 
 
 @app.get("/api/record/status", response_model=RecordResponse)
-async def record_status(session_id: str = "default") -> RecordResponse:
-    sid = _resolve_session(session_id)
+async def record_status(session_id: str = "default", camera_id: str = None) -> RecordResponse:
+    sid = (registry.session_for(camera_id) if camera_id else None) \
+        or _resolve_session(session_id)
     st = recording_service.status(sid)
     return RecordResponse(**{
         "recording": st.get("recording", False),

@@ -135,9 +135,25 @@ async def _stream_loop(websocket: WebSocket, session_id: str,
         in_flight = False
 
 
+async def _reject(websocket: WebSocket, message: str = "server_at_capacity") -> None:
+    """容量已滿 / 無法服務 → 通知並關閉（1013 = try again later）。"""
+    try:
+        await websocket.send_text(json.dumps({"type": "error", "message": message}))
+    except Exception:
+        pass
+    try:
+        await websocket.close(code=1013)
+    except Exception:
+        pass
+
+
 async def _cleanup_session(session_id: str) -> None:
-    """連線結束統一收尾：清推論/疼痛/baseline/錄製狀態。"""
+    """連線結束統一收尾：釋放 pool worker + 清推論/疼痛/baseline/錄製狀態。"""
     _active_sessions.pop(session_id, None)
+    try:
+        service.release(session_id)            # 還回 OF2 pool worker（managed 會關該隻 process）
+    except Exception:
+        pass
     try:
         pain_service.end_session(session_id)
     except Exception:
@@ -162,6 +178,11 @@ async def handle_au_websocket(websocket: WebSocket) -> None:
 
     session_id = str(uuid.uuid4())
     _active_sessions[session_id] = time.time()
+
+    if not service.acquire(session_id):        # OF2 pool 容量已滿
+        _active_sessions.pop(session_id, None)
+        await _reject(websocket)
+        return
 
     try:
         pain_service.reset(session_id)
@@ -205,6 +226,12 @@ async def handle_camera_websocket(websocket: WebSocket, camera_id: str) -> None:
 
     session_id = str(uuid.uuid4())
     _active_sessions[session_id] = time.time()
+
+    if not service.acquire(session_id):        # OF2 pool 容量已滿（K 台鏡頭上限）
+        _active_sessions.pop(session_id, None)
+        await _reject(websocket)
+        return
+
     try:
         pain_service.reset(session_id)
     except Exception:

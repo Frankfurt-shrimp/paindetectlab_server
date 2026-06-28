@@ -10,6 +10,7 @@ HOST / PORT / paths, same AU_LABELS naming convention. Differences:
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 # ── Server ──────────────────────────────────────────────────────────
@@ -46,7 +47,11 @@ OF2_ROOT:     Path = WEB_ROOT.parent                     # …/Openface2server
 AFER_ROOT:    Path = OF2_ROOT.parent                     # …/AFER
 
 FRONTEND_DIR: Path = WEB_ROOT / "frontend"
-OUTPUT_DIR:   Path = WEB_ROOT / "output"
+# OUTPUT_DIR 可由環境變數 PAIN_OUTPUT_DIR 覆寫（測試隔離用：讓 recordings.db / 錄影 / log
+# 落到暫存目錄，不汙染正式 output/）。
+OUTPUT_DIR:   Path = (Path(os.environ["PAIN_OUTPUT_DIR"])
+                      if os.environ.get("PAIN_OUTPUT_DIR")
+                      else WEB_ROOT / "output")
 LOGS_DIR:     Path = OUTPUT_DIR / "logs"
 SESSIONS_DIR: Path = OUTPUT_DIR / "sessions"
 
@@ -100,5 +105,11 @@ AUTH_LOCKOUT_SEC: float = 300.0                  # 鎖定 5 分鐘
 # 護理站監控顯示
 SNAPSHOT_DEFAULT_W: int = 0                       # grid 縮圖預設寬（0=原尺寸；>0 縮放）
 
-# OF2Server 池（Phase A：K=1，沿用既有單一 bind；Phase B 擴成多 port + 黏定指派）
-OF2_POOL_ZMQ_BINDS: list[str] = [OPENFACE2_SERVER_BIND]
+# OF2Server 池（Phase B）
+#   managed（預設）：inference_service 自己 spawn K 隻 OF2Server.exe（port base+i），
+#                    依 stream 黏定指派、租用前重啟（乾淨追蹤/正規化狀態）。容量 = K。
+#   connect（=0）：連單一外部 OPENFACE2_SERVER_BIND（舊行為，向後相容）。
+OF2_POOL_MANAGED: bool = _os.environ.get("OF2_POOL_MANAGED", "1") != "0"
+OF2_POOL_SIZE: int = int(_os.environ.get("OF2_POOL_SIZE", "4"))          # K = 同時最多鏡頭數
+OF2_POOL_BASE_PORT: int = int(_os.environ.get("OF2_POOL_BASE_PORT", "5570"))
+OF2_WORKER_READY_TIMEOUT_SEC: float = 30.0

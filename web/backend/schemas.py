@@ -81,12 +81,14 @@ class ConfigResponse(BaseModel):
 # ── 一鍵錄製（落地資料收集）──────────────────────────────────────────
 class RecordStartRequest(BaseModel):
     session_id: str = "default"      # 哪個 WS session 要錄（未帶則自動解析）
+    camera_id: Optional[str] = None  # 多鏡頭：指定錄哪一床（優先於 session_id）
     event_type: Optional[str] = None # 前端選單標籤（pain / 基礎情緒）；預設 pain
     notes: Optional[str] = None      # 自由備註（選填）
 
 
 class RecordStopRequest(BaseModel):
     session_id: str = "default"
+    camera_id: Optional[str] = None  # 多鏡頭：指定停哪一床
 
 
 class RecordResponse(BaseModel):

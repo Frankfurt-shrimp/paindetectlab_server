@@ -119,6 +119,32 @@ Full reference: **`API.md`**. Summary:
 | POST/GET | `/api/record/{start,stop,status}` | recording control |
 | GET/DELETE | `/api/recordings[/{uid}[/video]]` | list / preview (Range) / delete clips |
 
+## Multi-camera monitoring (Phase A–C)
+
+Beyond the single-stream inspector, the backend supports a **bedside-phone → server → nursing-station** topology: phones publish video, the nursing-station web subscribes to view live feeds + AU/PSPI/pain/emotion overlays. The patient-facing **nursing-station UI is a separate frontend** — this repo only provides the API.
+
+- **Publisher** `WSS /ws/camera/{camera_id}?token=…` — phone sends frames (same `FramePayload` as `/ws/au`). `/ws/au` is unchanged/backward-compatible.
+- **Subscriber** `WSS /ws/monitor` (session cookie) — receives a live **roster** (`camera_online`/`camera_offline`/`camera_state`, presence-based — no offline placeholders) + `monitor_frame` for subscribed cameras.
+- **Registry** `GET /api/cameras`, `GET /api/cameras/{id}`, `GET /api/cameras/{id}/snapshot.jpg?w=` (all require a session).
+- **Auth** `POST /api/auth/device/enroll` (phone, one-time → long-lived device token), `POST /api/auth/login` / `logout`, `GET /api/auth/session`, `GET /api/auth/devices`, `POST /api/auth/devices/{id}/revoke`.
+
+**OF2 pool**: because OpenFace 2.2 runs as a *stateful* video tracker, each stream gets its **own** `OpenFace2Server.exe` worker (managed pool, spawned on demand, restarted on lease for clean state). Capacity = `OF2_POOL_SIZE` cameras; excess connections are rejected. Set `OF2_POOL_MANAGED=0` to revert to a single shared external engine (legacy).
+
+**Configuration (env vars)**:
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `PAIN_APP_PASSWORD` | `painlab-dev` | shared password (phone enroll + nurse login). Set via a **git-ignored** `web/scripts/secret.local.ps1` the launchers source — never commit it. |
+| `OF2_POOL_MANAGED` | `1` | `1` = managed pool (per-camera workers); `0` = legacy single engine |
+| `OF2_POOL_SIZE` | `4` | max concurrent cameras (pool workers) |
+| `OF2_POOL_BASE_PORT` | `5570` | workers bind ZMQ `base+i` |
+| `CONTROL_REQUIRE_SESSION` | `0` | `1` = require login for record/baseline/recordings (recommended in prod) |
+| `SESSION_COOKIE_SECURE` | `0` | `1` when served over HTTPS (tunnel) |
+
+Nursing-station sessions persist to SQLite (survive restarts) with a sliding idle timeout. Recording and baseline calibration are addressable by `camera_id`. Smoke tests: `web/scripts/smoke_multicam_logic.py` (offline) and `web/scripts/smoke_e2e_multicam.py` (self-hosted end-to-end).
+
+> Deploy note: in managed-pool mode the launchers' pre-started single `OpenFace2Server.exe` is vestigial (the pool spawns its own); it can be removed. Cloudflare Access (edge identity) is recommended for the public tunnel — configured in the Cloudflare dashboard, not in code.
+
 ## Limitations & caveats
 
 - **Windows-only build** — links the OpenFace 2.2 Windows release `.lib` files (VS 2022+ v143, `/MD`, C++17).

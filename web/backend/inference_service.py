@@ -196,6 +196,19 @@ class InferenceService:
         except Exception:
             w.sock = None
 
+    def _recover_worker(self, w: _Worker) -> None:
+        """推論出錯後復原。managed 且 process 已死 → **重啟整隻**（crash 自癒）；
+        否則（外部/還活著）只重建 socket。當前這幀仍回 error，下一幀就恢復。"""
+        if self._managed:
+            proc_dead = (w.proc is None) or (w.proc.poll() is not None)
+            if proc_dead:
+                try:
+                    self._spawn_worker(w)        # 收殘骸 + 重起 + 連 socket
+                except Exception as exc:
+                    print(f"[pool] worker {w.index} respawn failed: {exc}", flush=True)
+                return
+        self._reset_worker_socket(w)
+
     # ── 租用 / 釋放（每個 WS 連線一個 stream）─────────────────────────
     def acquire(self, session_id: str) -> bool:
         """指派一隻 worker 給此 stream。managed：找空閒隻並重啟（乾淨狀態）；滿了回 False。
@@ -276,11 +289,11 @@ class InferenceService:
                 sock.send(image_bytes)
                 reply_raw = sock.recv()
             except zmq.error.Again:
-                self._reset_worker_socket(worker)
+                self._recover_worker(worker)
                 return self._null_result(
                     latency_ms=(time.perf_counter() - t0) * 1000, error="zmq_timeout")
             except Exception as exc:
-                self._reset_worker_socket(worker)
+                self._recover_worker(worker)
                 return self._null_result(
                     latency_ms=(time.perf_counter() - t0) * 1000, error=f"zmq_error:{exc}")
 

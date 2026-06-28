@@ -34,6 +34,10 @@ foreach ($p in @($OF2Server, $OFBin, $VenvPython, $WebRoot)) {
 }
 $VenvPython = (Resolve-Path $VenvPython).Path
 
+# Load local secrets (PAIN_APP_PASSWORD etc.) -- gitignored, optional
+$SecretFile = Join-Path $ScriptDir "secret.local.ps1"
+if (Test-Path $SecretFile) { . $SecretFile; Write-Host "[run_tunnel] loaded secret.local.ps1" }
+
 $cloudflared = Get-Command cloudflared -ErrorAction SilentlyContinue
 if (-not $cloudflared) {
     throw "cloudflared not found. winget install --id Cloudflare.cloudflared"

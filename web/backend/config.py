@@ -99,6 +99,9 @@ APP_PASSWORD_SHA256: str = _hashlib.sha256(
 SESSION_COOKIE_NAME: str = "painsid"             # 護理站 session cookie 名
 SESSION_IDLE_TIMEOUT_SEC: float = 1800.0         # 閒置逾時 30 分；活動會續命（監控期間不過期）
 SESSION_PERSIST_INTERVAL_SEC: float = 60.0       # sliding last_active 落地 DB 的節流（避免每次請求都寫）
+SESSION_COOKIE_SECURE: bool = _os.environ.get("SESSION_COOKIE_SECURE", "0") == "1"   # 上線(HTTPS)設 1
+# 錄製 / baseline / 錄影管理是否要求登入（預設 0 = 相容既有 inspector；上線設 1 才安全）
+CONTROL_REQUIRE_SESSION: bool = _os.environ.get("CONTROL_REQUIRE_SESSION", "0") == "1"
 DEVICE_TOKEN_BYTES: int = 32                     # device token 隨機長度
 AUTH_MAX_FAILS: int = 8                          # 同 IP 連續失敗鎖定門檻
 AUTH_LOCKOUT_SEC: float = 300.0                  # 鎖定 5 分鐘

@@ -211,20 +211,28 @@ def _resolve_session(session_id: str) -> str:
 
 
 @app.post("/api/baseline/start", response_model=BaselineResponse)
-async def baseline_start(req: CalibrationRequest) -> BaselineResponse:
-    sid = _resolve_session(req.session_id)
-    status = service.start_calibration(req.sample_count, session_id=sid)
-    return BaselineResponse(**status)
+async def baseline_start(req: CalibrationRequest, request: Request):
+    if not _control_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    sid = (registry.session_for(req.camera_id) if req.camera_id else None) \
+        or _resolve_session(req.session_id)
+    return BaselineResponse(**service.start_calibration(req.sample_count, session_id=sid))
 
 
 @app.get("/api/baseline", response_model=BaselineResponse)
-async def baseline_get(session_id: str = "default") -> BaselineResponse:
-    return BaselineResponse(**service.get_baseline_status(_resolve_session(session_id)))
+async def baseline_get(request: Request, session_id: str = "default", camera_id: str = None):
+    if not _control_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    sid = (registry.session_for(camera_id) if camera_id else None) or _resolve_session(session_id)
+    return BaselineResponse(**service.get_baseline_status(sid))
 
 
 @app.delete("/api/baseline", response_model=BaselineResponse)
-async def baseline_delete(session_id: str = "default") -> BaselineResponse:
-    return BaselineResponse(**service.clear_baseline(_resolve_session(session_id)))
+async def baseline_delete(request: Request, session_id: str = "default", camera_id: str = None):
+    if not _control_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    sid = (registry.session_for(camera_id) if camera_id else None) or _resolve_session(session_id)
+    return BaselineResponse(**service.clear_baseline(sid))
 
 
 # ── 一鍵錄製（落地資料收集）──────────────────────────────────────────────────
@@ -246,7 +254,9 @@ async def _auto_stop_after_max(session_id: str, recording_uid: str) -> None:
 
 
 @app.post("/api/record/start", response_model=RecordResponse)
-async def record_start(req: RecordStartRequest) -> RecordResponse:
+async def record_start(req: RecordStartRequest, request: Request):
+    if not _control_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
     sid = (registry.session_for(req.camera_id) if req.camera_id else None) \
         or _resolve_session(req.session_id)
     # 驗證標籤（不在清單也允許，但記 log 提醒）
@@ -264,7 +274,9 @@ async def record_start(req: RecordStartRequest) -> RecordResponse:
 
 
 @app.post("/api/record/stop", response_model=RecordResponse)
-async def record_stop(req: RecordStopRequest) -> RecordResponse:
+async def record_stop(req: RecordStopRequest, request: Request):
+    if not _control_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
     sid = (registry.session_for(req.camera_id) if req.camera_id else None) \
         or _resolve_session(req.session_id)
     # 編碼 mp4 較重 → 丟 thread
@@ -276,7 +288,9 @@ async def record_stop(req: RecordStopRequest) -> RecordResponse:
 
 
 @app.get("/api/record/status", response_model=RecordResponse)
-async def record_status(session_id: str = "default", camera_id: str = None) -> RecordResponse:
+async def record_status(request: Request, session_id: str = "default", camera_id: str = None):
+    if not _control_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
     sid = (registry.session_for(camera_id) if camera_id else None) \
         or _resolve_session(session_id)
     st = recording_service.status(sid)
@@ -291,14 +305,18 @@ async def record_status(session_id: str = "default", camera_id: str = None) -> R
 
 
 @app.get("/api/recordings")
-async def recordings_list(limit: int = 100, offset: int = 0,
+async def recordings_list(request: Request, limit: int = 100, offset: int = 0,
                           event_type: str = None) -> JSONResponse:
+    if not _control_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
     rows = db.list_recordings(limit=limit, offset=offset, event_type=event_type)
     return JSONResponse({"count": db.count_recordings(), "recordings": rows})
 
 
 @app.get("/api/recordings/{recording_uid}")
-async def recordings_detail(recording_uid: str) -> JSONResponse:
+async def recordings_detail(recording_uid: str, request: Request) -> JSONResponse:
+    if not _control_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
     row = db.get_recording(recording_uid)
     if not row:
         return JSONResponse({"error": "not_found"}, status_code=404)
@@ -315,8 +333,10 @@ def _safe_video_path(row: dict):
 
 
 @app.get("/api/recordings/{recording_uid}/video")
-async def recordings_video(recording_uid: str):
+async def recordings_video(recording_uid: str, request: Request):
     """串流 mp4 供前端 <video> 預覽（FileResponse 支援 Range，可拖曳）。"""
+    if not _control_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
     row = db.get_recording(recording_uid)
     if not row:
         return JSONResponse({"error": "not_found"}, status_code=404)
@@ -330,8 +350,10 @@ async def recordings_video(recording_uid: str):
 
 
 @app.delete("/api/recordings/{recording_uid}")
-async def recordings_delete(recording_uid: str) -> JSONResponse:
+async def recordings_delete(recording_uid: str, request: Request) -> JSONResponse:
     """刪除一筆錄影：先刪 DB 紀錄，再刪 mp4 檔。"""
+    if not _control_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
     row = db.delete_recording(recording_uid)   # 回傳被刪的 row（含 video_path）
     if not row:
         return JSONResponse({"error": "not_found"}, status_code=404)
@@ -368,6 +390,12 @@ def _session_ok(request: Request) -> bool:
     return auth.validate_session(request.cookies.get(cfg.SESSION_COOKIE_NAME))
 
 
+def _control_ok(request: Request) -> bool:
+    """錄製 / 校準 / 錄影管理的授權：未開 CONTROL_REQUIRE_SESSION 時放行（相容既有
+    inspector）；開了則需有效 session（上線建議開）。"""
+    return (not cfg.CONTROL_REQUIRE_SESSION) or _session_ok(request)
+
+
 @app.post("/api/auth/device/enroll")
 async def auth_device_enroll(req: EnrollRequest, request: Request) -> JSONResponse:
     """手機一次輸入系統密碼 → 換長期 device token（之後 /ws/camera 帶 token）。"""
@@ -389,7 +417,7 @@ async def auth_login(req: LoginRequest, request: Request) -> JSONResponse:
     # 注意：上線（HTTPS tunnel）應加 secure=True；dev http 為了能測先不設。
     resp.set_cookie(
         key=cfg.SESSION_COOKIE_NAME, value=res["session_id"],
-        httponly=True, samesite="lax",
+        httponly=True, samesite="lax", secure=cfg.SESSION_COOKIE_SECURE,
         max_age=int(cfg.SESSION_IDLE_TIMEOUT_SEC))
     return resp
 

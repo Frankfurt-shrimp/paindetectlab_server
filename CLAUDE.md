@@ -769,3 +769,22 @@ Files modified: `web/backend/recording_service.py`（核心）、`web/backend/co
 
 注意：改的是 Python 後端，uvicorn 無 --reload → **要重啟 server 才生效**（關掉 tunnel 視窗、
 重開桌面捷徑即可；新錄的影片才是 H.264，舊檔仍是 mp4v）。
+
+### 2026-06-28 (多鏡頭監控後端 Phase A–C — camera/monitor + OF2 池 + 認證)
+把系統從「鏡頭=顯示同一裝置」升級成 **hub / pub-sub**：床邊手機(publisher) → server → 護理站 web(subscriber)，支援多床。**規劃檔在 `PM/規劃文件/多鏡頭監控_後端規劃.md`**。`/ws/au` 行為完全不變（向後相容；目前手機仍用它，改接 `/ws/camera` 後才進監控牆）。
+
+**關鍵設計**：
+- **OF2 池（多鏡頭正確性的核心）**：`OpenFace2Server.cpp` 是**有狀態 video tracker**（`OptimizeForVideos` + 跨幀 CLNF/person-norm，ZMQ loop 從不 reset）→ 多鏡頭共用一個 engine 會互相污染。`inference_service` 改成 **managed pool**：依 stream(session_id) **黏定一隻** worker、**租用前重啟該隻**（restart-on-lease 拿乾淨狀態，免改 C++）、per-instance 鎖→真正並行、**容量=K**（滿了拒絕，WS close 1013）。`OF2_POOL_MANAGED=0` 還原舊單引擎(connect-mode)。pool 會**自己 spawn OF2Server.exe**（`OF2_POOL_BASE_PORT`+i），故啟動腳本預啟的那隻 OF2Server 變多餘（先留著無害；之後可移除）。worker 崩潰會自動 respawn。
+- **presence registry**（`camera_registry.py`）：只保有在線鏡頭、斷線即移除（**無離線佔位**）；上線/下線/疼痛旗標翻轉發事件。
+- **hub fan-out**（`hub.py`）：roster 事件廣播給所有 monitor（grid 即時數量/燈號）、focus `monitor_frame` 只給訂閱者；per-viewer 有界 queue + drop-oldest。
+- **認證**（`auth.py`，走公開外網必做）：**單一共用密碼**（`PAIN_APP_PASSWORD` 環境變數，本機由 gitignore 的 `web/scripts/secret.local.ps1` 設；**不進 repo**）。手機 = enroll 一次換長期 device token（雜湊存 `db.devices`，可撤銷）；護理站 = 密碼 login → httpOnly session cookie，sliding idle timeout + **SQLite 持久化(跨重啟不掉登入)** + 監控輪詢/WS 當心跳續命。login 速率限制/鎖定。`CONTROL_REQUIRE_SESSION=1` 時 record/baseline/recordings 需登入（預設 0 相容 inspector）。`SESSION_COOKIE_SECURE=1` 上線(HTTPS)用。
+- 錄製 + baseline 皆可用 `camera_id` 定位該床。
+
+**新增端點**：`WSS /ws/camera/{camera_id}?token=`、`WSS /ws/monitor`(cookie)、`GET /api/cameras`、`/api/cameras/{id}`、`/api/cameras/{id}/snapshot.jpg`、`POST /api/auth/device/enroll`、`/api/auth/login|logout`、`GET /api/auth/session`、`GET /api/auth/devices`、`POST /api/auth/devices/{id}/revoke`。
+
+**新增檔**：`web/backend/{camera_registry,hub,auth}.py`、`web/scripts/{smoke_multicam_logic,smoke_e2e_multicam}.py`、`web/scripts/secret.local.ps1`(gitignored)。
+**改檔**：`web/backend/{inference_service(改池),websocket_server(抽共用迴圈+camera/monitor handler),app,config,schemas,db(devices+sessions 表)}.py`、`web/scripts/{run_dev,run_tunnel}.ps1`(source secret)、`.gitignore`。
+
+**驗證**：`smoke_multicam_logic.py`（auth/registry/hub/session 持久化離線測）全過；`smoke_e2e_multicam.py` **自起測試 server（managed pool K=2、測試埠、暫存 output）跑真實人臉，34/34 全 PASS**——兩支不同臉手機並行(2 worker)、容量拒第3台、roster 上下線(presence)、認證(含負向/gating)、per-camera 錄製+baseline。
+
+**狀態**：本機 commit、**尚未 push（等使用者確認）**。未做：API.md 還沒補新端點、Cloudflare Access(ops)、launcher 移除多餘 pre-start、Phase D(WebRTC/回放)。

@@ -111,6 +111,7 @@ class RecordResponse(BaseModel):
 class CalibrationRequest(BaseModel):
     sample_count: int = 30           # ~3 s at 10 Hz
     session_id: str = "default"      # 哪台設備校準（per-session baseline）
+    camera_id: Optional[str] = None  # 多鏡頭：指定校準哪一床（優先於 session_id）
 
 
 class BaselineResponse(BaseModel):

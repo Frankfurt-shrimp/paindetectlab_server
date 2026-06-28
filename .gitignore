@@ -32,6 +32,10 @@ output/
 # ── Deployment-specific config & secrets (create your own; not committed) ─
 # pain-tunnel.yml holds the Cloudflare tunnel UUID + a local credentials path.
 web/scripts/pain-tunnel.yml
+# Local-only secrets (e.g. secret.local.ps1 holding PAIN_APP_PASSWORD) — never commit.
+*.local.ps1
+secret.local.*
+.env.local
 .env
 *.env
 *.pem

@@ -835,3 +835,74 @@ web/output/recordings/YYYY-MM-DD/rec_<uid>.mp4   ← 影片
 
 > 隱私：影像為病患臉部敏感資料，同意流程由機構負責（目前 schema 未含 consent
 > 欄位，依使用者決策先不做）。存取權限請在部署環境控管。
+
+
+---
+
+## 12. 多鏡頭監控 API（Phase A–C）
+
+把系統從「鏡頭＝顯示同一裝置」升級為 **hub / pub-sub**：床邊手機（publisher）送影像 → server 推論 → 護理站 web（subscriber）顯示，支援多床。**護理站前端 UI 不在本後端範圍**，以下為手機 / 前端要接的契約。`/ws/au`（既有）行為完全不變、向後相容（手機改接 `/ws/camera` 後才會進監控牆）。
+
+### 12.1 認證（單一共用密碼）
+
+密碼由環境變數 `PAIN_APP_PASSWORD` 設定（本機放在 gitignore 的 `web/scripts/secret.local.ps1`，不進 repo）。
+
+| Method | Route | 說明 |
+|---|---|---|
+| POST | `/api/auth/device/enroll` | 手機一次性註冊：body `{password, camera_id, label?}` → `{device_token}`（長期、可撤銷） |
+| POST | `/api/auth/login` | 護理站登入：body `{password}` → 設 httpOnly cookie `painsid`（sliding idle timeout + SQLite 持久化） |
+| POST | `/api/auth/logout` | 登出（清 cookie + DB） |
+| GET | `/api/auth/session` | `{authenticated: bool}` |
+| GET | `/api/auth/devices` | 已註冊裝置清單（需登入） |
+| POST | `/api/auth/devices/{camera_id}/revoke` | 撤銷某床的 device token（需登入） |
+
+錯密碼/未授權回 401；連續失敗鎖定回 429。
+
+### 12.2 手機鏡頭（publisher）
+
+**`WSS /ws/camera/{camera_id}?token=<device_token>&label=<顯示名>`**
+
+- 連上回 `session_start`（含 `camera_id`）。
+- 之後送 frame：與 `/ws/au` 相同的 `FramePayload`（`type:"frame"`、`frame_index`、`client_ts`、`width`、`height`、`image_b64`）。
+- server 回 `AuResult`（手機可忽略）。token 必須對應該 `camera_id`，否則拒絕（close 1008）。
+- 同時上線鏡頭上限 = `OF2_POOL_SIZE`；超過時拒絕（close 1013）。
+
+### 12.3 護理站（subscriber）
+
+**`WSS /ws/monitor`**（需帶 §12.1 的 `painsid` cookie；驗證失敗 close 1008）
+
+- 連上先收完整 roster（只含在線鏡頭、presence-based、無離線佔位）：
+  ```jsonc
+  { "type":"roster", "cameras":[
+      { "camera_id":"bed-12A","label":"12A床","status":"online",
+        "pain_flag":false,"pain_prob_smoothed":0.1,"face_found_ratio":0.9,"baseline_active":false } ] }
+  ```
+- 送訂閱：`{ "type":"subscribe", "camera_ids":["bed-12A"] | "all", "mode":"focus" }`
+- 之後即時收到：
+  - roster delta：`{"type":"camera_online","camera":{...}}`、`{"type":"camera_offline","camera_id":"bed-12A"}`、`{"type":"camera_state","camera_id":"...","pain_flag":true,"pain_prob_smoothed":0.6}`（grid 即時加/移格與燈號）
+  - focus 影像：`{"type":"monitor_frame","camera_id":"...","frame_index":N,"server_ts":...,"image_b64":"...","result":{ face_found, au{}, emotion, pain_prob, pain_prob_smoothed, pain_flag, ... }}`
+
+### 12.4 鏡頭清單 / 縮圖（grid 用，皆需登入）
+
+| Method | Route | 說明 |
+|---|---|---|
+| GET | `/api/cameras` | 在線鏡頭清單（每筆同 roster；presence-based） |
+| GET | `/api/cameras/{camera_id}` | 單台詳情 |
+| GET | `/api/cameras/{camera_id}/snapshot.jpg?w=320` | 最新一幀（可選縮寬；grid `<img>` 低頻輪詢退路） |
+
+### 12.5 錄製 / 校準用 camera_id 定位
+
+`/api/record/*` 與 `/api/baseline/*` 的 body / query 可帶 `camera_id`（優先於 `session_id`），對「指定床」操作。當 `CONTROL_REQUIRE_SESSION=1` 時，這些端點與 `/api/recordings/*` 需登入。
+
+### 12.6 相關環境變數
+
+| 變數 | 預設 | 說明 |
+|---|---|---|
+| `PAIN_APP_PASSWORD` | `painlab-dev` | 共用密碼（放 `secret.local.ps1`） |
+| `OF2_POOL_MANAGED` | `1` | 1 = 每鏡頭專屬 worker 池；0 = 舊單引擎 |
+| `OF2_POOL_SIZE` | `4` | 同時最多鏡頭數（pool worker 數） |
+| `OF2_POOL_BASE_PORT` | `5570` | pool worker 的 ZMQ 起始 port |
+| `CONTROL_REQUIRE_SESSION` | `0` | 1 = record/baseline/recordings 需登入 |
+| `SESSION_COOKIE_SECURE` | `0` | HTTPS 上線設 1 |
+
+> 設計與分階段細節見 `PM/規劃文件/多鏡頭監控_後端規劃.md` 與 `CLAUDE.md`（2026-06-28 entry）。

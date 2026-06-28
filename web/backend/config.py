@@ -77,3 +77,28 @@ RECORD_FFMPEG_TIMEOUT: float = 300.0       # 單段編碼逾時（秒；與 5 �
 CERTS_DIR:    Path = AFER_ROOT / "OpenFace3LiteWeb" / "certs"
 SSL_KEYFILE:  Path = CERTS_DIR / "key.pem"
 SSL_CERTFILE: Path = CERTS_DIR / "cert.pem"
+
+# ── 多鏡頭監控 + 認證（Phase A）─────────────────────────────────────
+import hashlib as _hashlib
+import os as _os
+
+# 單一系統密碼（手機 enroll + 護理站 login 共用）。明文不落地，只存雜湊。
+# 來源：環境變數 PAIN_APP_PASSWORD；未設時用 dev 預設（會在啟動時警告）。
+_APP_PASSWORD_PLAINTEXT: str = _os.environ.get("PAIN_APP_PASSWORD", "")
+APP_PASSWORD_IS_DEFAULT: bool = not _APP_PASSWORD_PLAINTEXT
+if not _APP_PASSWORD_PLAINTEXT:
+    _APP_PASSWORD_PLAINTEXT = "painlab-dev"      # dev 預設；上線務必設 PAIN_APP_PASSWORD
+APP_PASSWORD_SHA256: str = _hashlib.sha256(
+    _APP_PASSWORD_PLAINTEXT.encode("utf-8")).hexdigest()
+
+SESSION_COOKIE_NAME: str = "painsid"             # 護理站 session cookie 名
+SESSION_IDLE_TIMEOUT_SEC: float = 1800.0         # 閒置逾時 30 分；活動會續命（監控期間不過期）
+DEVICE_TOKEN_BYTES: int = 32                     # device token 隨機長度
+AUTH_MAX_FAILS: int = 8                          # 同 IP 連續失敗鎖定門檻
+AUTH_LOCKOUT_SEC: float = 300.0                  # 鎖定 5 分鐘
+
+# 護理站監控顯示
+SNAPSHOT_DEFAULT_W: int = 0                       # grid 縮圖預設寬（0=原尺寸；>0 縮放）
+
+# OF2Server 池（Phase A：K=1，沿用既有單一 bind；Phase B 擴成多 port + 黏定指派）
+OF2_POOL_ZMQ_BINDS: list[str] = [OPENFACE2_SERVER_BIND]

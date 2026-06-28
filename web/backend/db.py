@@ -52,6 +52,18 @@ CREATE TABLE IF NOT EXISTS recordings (
 );
 CREATE INDEX IF NOT EXISTS idx_recordings_event ON recordings(event_type);
 CREATE INDEX IF NOT EXISTS idx_recordings_time  ON recordings(button_pressed_at);
+
+-- 多鏡頭監控：已註冊的手機鏡頭裝置（device enrollment）
+-- 只存 token 的 sha256 雜湊（不存明文 token），DB 外洩也無法直接拿來用。
+CREATE TABLE IF NOT EXISTS devices (
+    token_hash   TEXT PRIMARY KEY,    -- sha256(device_token)
+    camera_id    TEXT,                -- 綁定的床號
+    label        TEXT,                -- 顯示名
+    enrolled_at  TEXT,
+    last_seen    TEXT,
+    revoked      INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_devices_camera ON devices(camera_id);
 """
 
 # 寫入時允許的欄位（白名單，避免亂塞）
@@ -127,3 +139,51 @@ def delete_recording(recording_uid: str) -> Optional[dict]:
     with _lock, _conn() as con:
         con.execute("DELETE FROM recordings WHERE recording_uid = ?", (recording_uid,))
     return row
+
+
+# ── devices（多鏡頭監控的手機裝置 enrollment）─────────────────────────
+def insert_device(token_hash: str, camera_id: str, label: str, enrolled_at: str) -> None:
+    """新增（或覆蓋）一台裝置。同 token_hash 幾乎不會撞（隨機 token），用 REPLACE 保險。"""
+    with _lock, _conn() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO devices "
+            "(token_hash, camera_id, label, enrolled_at, last_seen, revoked) "
+            "VALUES (?, ?, ?, ?, ?, 0)",
+            (token_hash, camera_id, label, enrolled_at, enrolled_at))
+
+
+def get_active_device(token_hash: str) -> Optional[dict]:
+    """回傳未撤銷的裝置 row；不存在或已撤銷回 None。"""
+    with _lock, _conn() as con:
+        row = con.execute(
+            "SELECT * FROM devices WHERE token_hash = ? AND revoked = 0",
+            (token_hash,)).fetchone()
+    return dict(row) if row else None
+
+
+def touch_device(token_hash: str, ts: str) -> None:
+    with _lock, _conn() as con:
+        con.execute("UPDATE devices SET last_seen = ? WHERE token_hash = ?",
+                    (ts, token_hash))
+
+
+def list_devices() -> list[dict]:
+    with _lock, _conn() as con:
+        rows = con.execute(
+            "SELECT * FROM devices ORDER BY enrolled_at DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def revoke_device(camera_id: Optional[str] = None,
+                  token_hash: Optional[str] = None) -> int:
+    """撤銷裝置（依 camera_id 或 token_hash）。回傳影響筆數。"""
+    with _lock, _conn() as con:
+        if token_hash:
+            cur = con.execute(
+                "UPDATE devices SET revoked = 1 WHERE token_hash = ?", (token_hash,))
+        elif camera_id:
+            cur = con.execute(
+                "UPDATE devices SET revoked = 1 WHERE camera_id = ?", (camera_id,))
+        else:
+            return 0
+        return int(cur.rowcount)

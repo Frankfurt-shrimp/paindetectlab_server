@@ -21,7 +21,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, Request, Response, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -43,12 +43,23 @@ from schemas import (
     BaselineResponse,
     CalibrationRequest,
     ConfigResponse,
+    EnrollRequest,
     HealthResponse,
+    LoginRequest,
     RecordResponse,
     RecordStartRequest,
     RecordStopRequest,
 )
-from websocket_server import handle_au_websocket, session_count, latest_active_session
+from websocket_server import (
+    handle_au_websocket,
+    handle_camera_websocket,
+    handle_monitor_websocket,
+    latest_active_session,
+    session_count,
+)
+import auth
+from camera_registry import registry
+from hub import hub
 
 
 # ── lifespan ────────────────────────────────────────────────────────────────
@@ -101,6 +112,13 @@ async def lifespan(app: FastAPI):
         print(f"[startup] recordings DB ready ({db.count_recordings()} existing)", flush=True)
     except Exception as exc:
         print(f"[startup] WARNING: recordings DB init failed: {exc}", flush=True)
+
+    # 5) 多鏡頭監控：CameraRegistry 事件 → Hub 廣播 roster 給護理站
+    registry.add_listener(lambda ev, payload: hub.broadcast_event(ev, payload))
+    if cfg.APP_PASSWORD_IS_DEFAULT:
+        print("[startup] WARNING: 使用 dev 預設系統密碼；上線請設環境變數 "
+              "PAIN_APP_PASSWORD", flush=True)
+    print("[startup] multicam ready (camera_registry + hub)", flush=True)
 
     yield
 
@@ -330,6 +348,127 @@ async def recordings_delete(recording_uid: str) -> JSONResponse:
 @app.websocket("/ws/au")
 async def ws_au(websocket: WebSocket) -> None:
     await handle_au_websocket(websocket)
+
+
+# ── 多鏡頭監控：認證（手機 enroll + 護理站 login）────────────────────────────
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
+
+def _session_ok(request: Request) -> bool:
+    return auth.validate_session(request.cookies.get(cfg.SESSION_COOKIE_NAME))
+
+
+@app.post("/api/auth/device/enroll")
+async def auth_device_enroll(req: EnrollRequest, request: Request) -> JSONResponse:
+    """手機一次輸入系統密碼 → 換長期 device token（之後 /ws/camera 帶 token）。"""
+    res = auth.enroll_device(req.password, req.camera_id, req.label, _client_ip(request))
+    if not res.get("ok"):
+        code = 429 if res.get("error") == "rate_limited" else 401
+        return JSONResponse(res, status_code=code)
+    return JSONResponse(res)
+
+
+@app.post("/api/auth/login")
+async def auth_login(req: LoginRequest, request: Request) -> JSONResponse:
+    """護理站密碼登入 → 設 httpOnly session cookie（sliding idle timeout，活動續命）。"""
+    res = auth.login(req.password, _client_ip(request))
+    if not res.get("ok"):
+        code = 429 if res.get("error") == "rate_limited" else 401
+        return JSONResponse(res, status_code=code)
+    resp = JSONResponse({"ok": True})
+    # 注意：上線（HTTPS tunnel）應加 secure=True；dev http 為了能測先不設。
+    resp.set_cookie(
+        key=cfg.SESSION_COOKIE_NAME, value=res["session_id"],
+        httponly=True, samesite="lax",
+        max_age=int(cfg.SESSION_IDLE_TIMEOUT_SEC))
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request) -> JSONResponse:
+    auth.logout(request.cookies.get(cfg.SESSION_COOKIE_NAME))
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(cfg.SESSION_COOKIE_NAME)
+    return resp
+
+
+@app.get("/api/auth/session")
+async def auth_session(request: Request) -> JSONResponse:
+    return JSONResponse({"authenticated": _session_ok(request)})
+
+
+@app.get("/api/auth/devices")
+async def auth_devices(request: Request) -> JSONResponse:
+    if not _session_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return JSONResponse({"devices": auth.list_devices()})
+
+
+@app.post("/api/auth/devices/{camera_id}/revoke")
+async def auth_device_revoke(camera_id: str, request: Request) -> JSONResponse:
+    if not _session_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    n = auth.revoke_device(camera_id)
+    return JSONResponse({"ok": True, "revoked": n})
+
+
+# ── 多鏡頭監控：鏡頭清單 / snapshot（grid 用；皆需 session）──────────────────
+
+@app.get("/api/cameras")
+async def cameras_list(request: Request) -> JSONResponse:
+    if not _session_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    # presence-based：只列目前在線的鏡頭（無離線佔位）
+    return JSONResponse({"cameras": registry.list_online()})
+
+
+@app.get("/api/cameras/{camera_id}")
+async def cameras_detail(camera_id: str, request: Request) -> JSONResponse:
+    if not _session_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    info = registry.get(camera_id)
+    if info is None:
+        return JSONResponse({"error": "not_found_or_offline"}, status_code=404)
+    return JSONResponse(info)
+
+
+@app.get("/api/cameras/{camera_id}/snapshot.jpg")
+async def cameras_snapshot(camera_id: str, request: Request, w: int = 0):
+    if not _session_ok(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    jpeg = registry.get_jpeg(camera_id)
+    if jpeg is None:
+        return JSONResponse({"error": "no_frame"}, status_code=404)
+    width = w or cfg.SNAPSHOT_DEFAULT_W
+    if width and width > 0:
+        try:
+            import cv2
+            import numpy as np
+            arr = np.frombuffer(jpeg, dtype=np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if img is not None and img.shape[1] > width:
+                hh = int(img.shape[0] * width / img.shape[1])
+                img = cv2.resize(img, (width, hh))
+                ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                if ok:
+                    jpeg = buf.tobytes()
+        except Exception:
+            pass   # 縮圖失敗 → 回原圖
+    return Response(content=jpeg, media_type="image/jpeg")
+
+
+# ── WebSocket：camera publisher / monitor subscriber ─────────────────────────
+
+@app.websocket("/ws/camera/{camera_id}")
+async def ws_camera(websocket: WebSocket, camera_id: str) -> None:
+    await handle_camera_websocket(websocket, camera_id)
+
+
+@app.websocket("/ws/monitor")
+async def ws_monitor(websocket: WebSocket) -> None:
+    await handle_monitor_websocket(websocket)
 
 
 # ── Static frontend ─────────────────────────────────────────────────────────

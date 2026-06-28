@@ -118,3 +118,14 @@ class BaselineResponse(BaseModel):
     samples_target: int
     started_at: Optional[float] = None    # epoch seconds when calibration started
     values: dict[str, float] = {}    # auN → baseline median
+
+
+# ── 多鏡頭監控：認證（Phase A）──────────────────────────────────────────
+class EnrollRequest(BaseModel):
+    password: str                    # 系統共用密碼
+    camera_id: str                   # 要綁定的床號（穩定識別）
+    label: Optional[str] = None      # 顯示名（未帶則用 camera_id）
+
+
+class LoginRequest(BaseModel):
+    password: str                    # 系統共用密碼

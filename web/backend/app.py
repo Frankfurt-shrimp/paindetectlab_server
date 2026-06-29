@@ -307,7 +307,7 @@ async def record_status(request: Request, session_id: str = "default", camera_id
 @app.get("/api/recordings")
 async def recordings_list(request: Request, limit: int = 100, offset: int = 0,
                           event_type: str = None) -> JSONResponse:
-    if not _control_ok(request):
+    if not _session_ok(request):   # 已存的病患影片：一律需登入（與 CONTROL_REQUIRE_SESSION 脫鉤）
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     rows = db.list_recordings(limit=limit, offset=offset, event_type=event_type)
     return JSONResponse({"count": db.count_recordings(), "recordings": rows})
@@ -315,7 +315,7 @@ async def recordings_list(request: Request, limit: int = 100, offset: int = 0,
 
 @app.get("/api/recordings/{recording_uid}")
 async def recordings_detail(recording_uid: str, request: Request) -> JSONResponse:
-    if not _control_ok(request):
+    if not _session_ok(request):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     row = db.get_recording(recording_uid)
     if not row:
@@ -335,7 +335,7 @@ def _safe_video_path(row: dict):
 @app.get("/api/recordings/{recording_uid}/video")
 async def recordings_video(recording_uid: str, request: Request):
     """串流 mp4 供前端 <video> 預覽（FileResponse 支援 Range，可拖曳）。"""
-    if not _control_ok(request):
+    if not _session_ok(request):   # 吐病患影片：一律需登入
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     row = db.get_recording(recording_uid)
     if not row:
@@ -352,7 +352,7 @@ async def recordings_video(recording_uid: str, request: Request):
 @app.delete("/api/recordings/{recording_uid}")
 async def recordings_delete(recording_uid: str, request: Request) -> JSONResponse:
     """刪除一筆錄影：先刪 DB 紀錄，再刪 mp4 檔。"""
-    if not _control_ok(request):
+    if not _session_ok(request):   # 刪病患影片：一律需登入
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     row = db.delete_recording(recording_uid)   # 回傳被刪的 row（含 video_path）
     if not row:

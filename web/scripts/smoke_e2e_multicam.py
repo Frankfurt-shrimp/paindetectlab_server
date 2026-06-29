@@ -72,7 +72,7 @@ def start_server():
         "OF2_POOL_MANAGED": "1",
         "OF2_POOL_SIZE": "2",                 # K=2 → 可測容量
         "OF2_POOL_BASE_PORT": "5570",
-        "CONTROL_REQUIRE_SESSION": "1",       # 測 record/baseline 需登入
+        # 用預設 CONTROL_REQUIRE_SESSION=0（真實預設）→ 驗證 recordings 即使旗標關閉仍需登入
         "PAIN_OUTPUT_DIR": str(SCRATCH / "e2e_output"),
     })
     (SCRATCH / "e2e_output").mkdir(parents=True, exist_ok=True)
@@ -242,38 +242,49 @@ async def run_e2e():
     check("bed-A frames carry pain field", any("pain_prob" in (m.get("result") or {}) for m in fa))
     check("/api/cameras lists bed-A", "bed-A" in await cameras_list(sid))
 
-    # ── 錄製：對 bed-A 一鍵錄一段（多鏡頭 camera_id 定位 + 需登入）──
-    print("[3b] recording bed-A by camera_id (gated)")
-    async with httpx.AsyncClient() as nc:        # 無 cookie → 應被擋
-        check("record/start without session -> 401",
-              (await nc.post(f"{URL}/api/record/start", json={"camera_id": "bed-A"})).status_code == 401)
+    # ── 錄製：對 bed-A 一鍵錄一段（flag=0：record 本身免登入；camera_id 定位該床）──
+    print("[3b] recording bed-A by camera_id")
+    rec_uid = None
     async with httpx.AsyncClient() as c:
         rs = await c.post(f"{URL}/api/record/start",
-                          json={"camera_id": "bed-A", "event_type": "pain"}, cookies={COOKIE: sid})
-        check("record/start bed-A ok (with session)",
-              rs.status_code == 200 and rs.json().get("recording") is True)
+                          json={"camera_id": "bed-A", "event_type": "pain"})
+        check("record/start bed-A ok", rs.status_code == 200 and rs.json().get("recording") is True)
     await asyncio.sleep(3.0)        # 錄幾秒串流影格
     async with httpx.AsyncClient() as c:
-        body = (await c.post(f"{URL}/api/record/stop",
-                             json={"camera_id": "bed-A"}, cookies={COOKIE: sid})).json()
+        body = (await c.post(f"{URL}/api/record/stop", json={"camera_id": "bed-A"})).json()
+    rec_uid = body.get("recording_uid")
     check("record/stop bed-A -> frames recorded", (body.get("frame_count") or 0) > 0)
     check("record/stop bed-A -> video_path set", bool(body.get("video_path")))
 
-    # ── baseline 校準：用 camera_id 定位該床（B1）+ 需登入（B2）──
-    print("[3c] baseline calibration bed-A by camera_id (gated)")
-    async with httpx.AsyncClient() as nc:
-        check("baseline/start without session -> 401",
-              (await nc.post(f"{URL}/api/baseline/start",
-                             json={"camera_id": "bed-A", "sample_count": 8})).status_code == 401)
+    # ── baseline 校準：用 camera_id 定位該床（B1）──
+    print("[3c] baseline calibration bed-A by camera_id")
     async with httpx.AsyncClient() as c:
         rb = await c.post(f"{URL}/api/baseline/start",
-                          json={"camera_id": "bed-A", "sample_count": 8}, cookies={COOKIE: sid})
-        check("baseline/start bed-A ok (with session)", rb.status_code == 200)
+                          json={"camera_id": "bed-A", "sample_count": 8})
+        check("baseline/start bed-A ok", rb.status_code == 200)
     await asyncio.sleep(2.5)        # 串流中收滿樣本 → finalize
     async with httpx.AsyncClient() as c:
-        bstat = (await c.get(f"{URL}/api/baseline",
-                             params={"camera_id": "bed-A"}, cookies={COOKIE: sid})).json()
+        bstat = (await c.get(f"{URL}/api/baseline", params={"camera_id": "bed-A"})).json()
     check("baseline bed-A active or calibrating", bool(bstat.get("active") or bstat.get("calibrating")))
+
+    # ── 錄影管理 API 一律需登入（本次修的重點：即使 CONTROL_REQUIRE_SESSION=0 也擋）──
+    print("[3d] recordings APIs require login (even with the flag OFF)")
+    async with httpx.AsyncClient() as nc:        # 無 cookie → 應被擋
+        check("GET /api/recordings without session -> 401",
+              (await nc.get(f"{URL}/api/recordings")).status_code == 401)
+    async with httpx.AsyncClient() as c:         # 有 cookie → OK
+        rl = await c.get(f"{URL}/api/recordings", cookies={COOKIE: sid})
+        check("GET /api/recordings with session -> 200", rl.status_code == 200)
+        recs = rl.json().get("recordings", []) if rl.status_code == 200 else []
+        check("recorded clip is listed",
+              (any(r.get("recording_uid") == rec_uid for r in recs)) if rec_uid else (len(recs) > 0))
+    if rec_uid:
+        async with httpx.AsyncClient() as nc:
+            check("GET recording VIDEO without session -> 401",
+                  (await nc.get(f"{URL}/api/recordings/{rec_uid}/video")).status_code == 401)
+        async with httpx.AsyncClient() as c:
+            check("GET recording VIDEO with session -> 200",
+                  (await c.get(f"{URL}/api/recordings/{rec_uid}/video", cookies={COOKIE: sid})).status_code == 200)
 
     # ── 床B 手機上線（第 2 個 worker 並行）──
     print("[4] camera bed-B publishes (different face) — 2 workers parallel")
